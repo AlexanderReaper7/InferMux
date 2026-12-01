@@ -13,6 +13,8 @@
   age,
   gnupg,
   bun,
+  # Speech asked for as Opus is encoded through it (internal/speech, 0033).
+  ffmpeg-headless,
   # llama-swap's web dashboard. Its npm dependencies come from
   # registry.npmjs.org; without it InferMux serves the API only.
   withUI ? true,
@@ -116,6 +118,7 @@ in
     sops
     age
     gnupg
+    ffmpeg-headless
   ];
 
   preBuild = ''
@@ -131,7 +134,7 @@ in
   # included: only our start gate's test runs there.
   checkPhase = ''
     runHook preCheck
-    go test -count=1 ./internal/warden/ ./internal/remote/ ./internal/failover/ ./internal/catalog/ ./internal/muxui/ ./internal/adapter/ ./internal/stats/ ./internal/live/ ./internal/stream/... ./internal/placement/ ./internal/configstore/ ./internal/cpurun/ ./internal/fetch/ ./internal/jobs/ ./internal/hold/ ./internal/drain/ ./cmd/infermux-config/ ./cmd/infermux-hold/ ./e2e/ ./internal/server/ ./internal/swaputil/ .
+    go test -count=1 ./internal/warden/ ./internal/remote/ ./internal/failover/ ./internal/catalog/ ./internal/muxui/ ./internal/adapter/ ./internal/stats/ ./internal/live/ ./internal/stream/... ./internal/placement/ ./internal/configstore/ ./internal/cpurun/ ./internal/fetch/ ./internal/jobs/ ./internal/hold/ ./internal/drain/ ./internal/speech/ ./cmd/infermux-config/ ./cmd/infermux-hold/ ./e2e/ ./internal/server/ ./internal/swaputil/ .
     go test -count=1 -run '^TestTheStartGate' ./internal/process/
     runHook postCheck
   '';
@@ -140,7 +143,8 @@ in
   # /run/opengl-driver on NixOS, which is on no default search path.
   postInstall = ''
     mv $out/bin/llama-swap $out/bin/infermux
-    wrapProgram $out/bin/infermux --prefix LD_LIBRARY_PATH : ${addDriverRunpath.driverLink}/lib
+    wrapProgram $out/bin/infermux --prefix LD_LIBRARY_PATH : ${addDriverRunpath.driverLink}/lib \
+      --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
   '';
 
   passthru = { inherit ui webui upstream; };

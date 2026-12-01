@@ -240,6 +240,11 @@ type Model struct {
 	// on the GPU is refused while the card has less free (the user's
 	// decision 17 of 2026-10-15). 0 is unchecked.
 	VRAMMB int
+	// SpeechSampleRate is the rate in Hz of the raw PCM the model streams,
+	// from speech_sample_rate. A speech request that asks for Opus is then
+	// asked of the model as streamed PCM and encoded as it comes; without
+	// it, as a WAV (internal/speech, 0033). 0 is none.
+	SpeechSampleRate int
 }
 
 // File is a file a model needs on the host that runs it.
@@ -368,6 +373,12 @@ func parseModel(name string, raw []byte) (*Model, error) {
 			return nil, fmt.Errorf("line %d: vram_mb is the VRAM the model holds once serving, in MB: a whole number above 0", v.Line)
 		}
 		deleteKey(body, "vram_mb")
+	}
+	if v := mapValue(body, "speech_sample_rate"); v != nil {
+		if v.ShortTag() != "!!int" || v.Decode(&m.SpeechSampleRate) != nil || m.SpeechSampleRate < 8000 || m.SpeechSampleRate > 384000 {
+			return nil, fmt.Errorf("line %d: speech_sample_rate is the rate of the raw PCM the model streams, in Hz: a whole number from 8000 to 384000", v.Line)
+		}
+		deleteKey(body, "speech_sample_rate")
 	}
 	if strings.TrimSpace(m.Cmd()) == "" {
 		return nil, fmt.Errorf("cmd is missing")
@@ -685,7 +696,7 @@ func mapValue(n *yaml.Node, key string) *yaml.Node {
 // merge key was, in the order yaml.v3's decode applies them, llama-swap's
 // included: the mapping's own keys win, then each source's own keys before
 // its own merge, the first source first. InferMux reads and rewrites a
-// model's keys by name, cmd, env, aliases, files and vram_mb, so none of them
+// model's keys by name, cmd, env, aliases, files, vram_mb and speech_sample_rate, so none of them
 // may reach llama-swap through a merge InferMux did not read (sol, review
 // 15, M2). It compares keys by their text, so each key of the mapping and of
 // a source, with a merge or without, is first plainKey's. llama-swap decodes

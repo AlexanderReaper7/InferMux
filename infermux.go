@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/remote"
 	"github.com/mostlygeek/llama-swap/internal/server"
+	"github.com/mostlygeek/llama-swap/internal/speech"
 	"github.com/mostlygeek/llama-swap/internal/stats"
 	"github.com/mostlygeek/llama-swap/internal/stream"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
@@ -241,7 +243,22 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	peerModel := func(id string) (string, string, bool) { return active().PeerModel(id) }
 	// Mark is next to llama-swap, so its marker tells failover on any host
 	// that this host's llama-swap never sent the request to a model (0016, 3).
-	enriched := catalog.Enrich(stream.Route(failover.Mark(httpServer.Handler)), &catalog.Deriver{}, command, &catalog.Peers{Lookup: peerModel})
+	// A speech request asking for Opus is encoded on the host that runs its
+	// model, so the encoder sits next to llama-swap, under the remote
+	// router, and sees only this host's models (0033). The rates come with
+	// the one config's part.
+	var speechRates atomic.Pointer[map[string]int]
+	speeches := &speech.Encoder{Model: func(requested string) (int, bool) {
+		peer, model, ok := active().QualifyModel(requested)
+		if !ok || peer != "" {
+			return 0, false
+		}
+		if rates := speechRates.Load(); rates != nil {
+			return (*rates)[model], true
+		}
+		return 0, true
+	}, Logf: log.Warnf}
+	enriched := catalog.Enrich(stream.Route(speeches.Wrap(failover.Mark(httpServer.Handler))), &catalog.Deriver{}, command, &catalog.Peers{Lookup: peerModel})
 	remotes := &remoteHolder{next: enriched, local: local, log: log}
 	keyFile := &keyFileHolder{file: cfg.RemoteKeyFile}
 	// Under the one config, the other hosts arrive with its part (one.start).
@@ -381,6 +398,8 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 			}
 			failovers.Set(routesOf(part))
 			w.SetPlacement(placedOf(part))
+			rates := speechRatesOf(part)
+			speechRates.Store(&rates)
 			// New places may take a job every old one refused.
 			jobStore.Wake()
 		}
@@ -547,6 +566,18 @@ func placedOf(part *placement.Part) warden.Placement {
 		p[name] = warden.Placed{Devices: on, VRAMMB: l.VRAMMB}
 	}
 	return p
+}
+
+// speechRatesOf is each local instance's speech_sample_rate, by the name
+// llama-swap serves it as (0033).
+func speechRatesOf(part *placement.Part) map[string]int {
+	rates := map[string]int{}
+	for instance, l := range part.Local {
+		if l.SpeechSampleRate > 0 {
+			rates[instance] = l.SpeechSampleRate
+		}
+	}
+	return rates
 }
 
 // runnerUnit is the CPU runner's unit, read over its socket. The runner may

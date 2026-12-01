@@ -99,8 +99,8 @@ func Schema() map[string]any {
 	return s
 }
 
-// ModelSchema is models/<name>.yaml's: llama-swap's model entry, files:
-// and vram_mb:.
+// ModelSchema is models/<name>.yaml's: llama-swap's model entry, files:,
+// vram_mb: and speech_sample_rate:.
 func ModelSchema() map[string]any {
 	var s map[string]any
 	if err := json.Unmarshal(upstreamModel, &s); err != nil {
@@ -121,6 +121,12 @@ func ModelSchema() map[string]any {
 		"type":        "integer",
 		"minimum":     1,
 		"description": "The VRAM the model holds once serving, in MB. A start on the GPU answers 503 at once, for every key, while the card's own free figure is less.",
+	}
+	s["properties"].(map[string]any)["speech_sample_rate"] = map[string]any{
+		"type":        "integer",
+		"minimum":     8000,
+		"maximum":     384000,
+		"description": "The rate in Hz of the raw PCM a speech model streams, such as an audio.cpp server with --mode streaming. A /v1/audio/speech request with response_format opus is then asked of the model as streamed PCM and encoded to Ogg Opus as it comes; without it, as a WAV, encoded once whole.",
 	}
 	return s
 }

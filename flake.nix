@@ -26,6 +26,8 @@
           pkgs.sops
           pkgs.age
           pkgs.gnupg
+          # internal/speech encodes through it (0033).
+          pkgs.ffmpeg-headless
         ];
         # As in nix/package.nix: go-nvml's symbols resolve at dlopen, not at load.
         hardeningDisable = [ "bindnow" ];

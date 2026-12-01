@@ -55,6 +55,8 @@ type Local struct {
 	Devices []string `json:"devices"`
 	Files   []string `json:"files"`
 	VRAMMB  int      `json:"vram_mb,omitempty"`
+	// SpeechSampleRate is the model's speech_sample_rate (0033).
+	SpeechSampleRate int `json:"speech_sample_rate,omitempty"`
 }
 
 // Instance is the name a model has on one device of a host. Its first place
@@ -154,7 +156,7 @@ func (c *Config) DeriveFor(host string, opts Options) (*Part, error) {
 				instanceOn[p.Device()] = map[string]string{}
 			}
 			instanceOn[p.Device()][name] = instance
-			part.Local[instance] = Local{Model: name, Devices: append([]string{p.Device()}, p.Occupies...), Files: files, VRAMMB: m.VRAMMB}
+			part.Local[instance] = Local{Model: name, Devices: append([]string{p.Device()}, p.Occupies...), Files: files, VRAMMB: m.VRAMMB, SpeechSampleRate: m.SpeechSampleRate}
 		}
 	}
 	doc := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}

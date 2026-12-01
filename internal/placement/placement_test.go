@@ -239,6 +239,9 @@ func TestRefused(t *testing.T) {
 		{"bad hash", hosts, map[string]string{"m": "cmd: x\nfiles: {/x.gguf: {sha256: abc}}\n"}, "sha256 must be 64"},
 		{"no VRAM", hosts, map[string]string{"m": "cmd: x\nvram_mb: 0\n"}, "vram_mb is the VRAM the model holds once serving"},
 		{"VRAM in GB", hosts, map[string]string{"m": "cmd: x\nvram_mb: 3.1\n"}, "vram_mb is the VRAM the model holds once serving"},
+		{"rate in kHz", hosts, map[string]string{"m": "cmd: x\nspeech_sample_rate: 44.1\n"}, "speech_sample_rate is the rate of the raw PCM"},
+		{"no rate", hosts, map[string]string{"m": "cmd: x\nspeech_sample_rate: 0\n"}, "speech_sample_rate is the rate of the raw PCM"},
+		{"rate as text", hosts, map[string]string{"m": "cmd: x\nspeech_sample_rate: \"44100\"\n"}, "speech_sample_rate is the rate of the raw PCM"},
 		{"one path, two files", hosts, map[string]string{"m": "cmd: x\nfiles: {/x.gguf: {sha256: " + strings.Repeat("a", 64) + "}}\n", "n": "cmd: x\nfiles: {/x.gguf: {sha256: " + strings.Repeat("b", 64) + "}}\n"}, "m and n name /x.gguf differently"},
 		{"flag", hosts + "balance: {m: [{place: a/gpu, flags: {ctx: 3}}]}\n", model, `"ctx" is not a flag`},
 		{"place setting", hosts + "balance: {m: [{place: a/gpu, weight: 3}]}\n", model, `unknown place setting "weight"`},
@@ -458,5 +461,30 @@ func TestVRAMNeed(t *testing.T) {
 	}
 	if strings.Contains(string(part.LlamaSwap), "vram_mb") {
 		t.Errorf("llama-swap's entry has vram_mb:\n%s", part.LlamaSwap)
+	}
+}
+
+// speech_sample_rate is InferMux's, like vram_mb: each instance of the model
+// carries it, its failover place's included, and llama-swap's entry does
+// not (0033).
+func TestSpeechSampleRate(t *testing.T) {
+	cfg, _, err := Parse(files(hosts+"balance: {m: [a/gpu]}\nfailover: {m: [a/cpu]}\n", map[string]string{
+		"m": "cmd: run\nspeech_sample_rate: 44100\n",
+		"n": "cmd: run\n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := cfg.Derive("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for instance, rate := range map[string]int{"m": 44100, "m@cpu": 44100} {
+		if got := part.Local[instance].SpeechSampleRate; got != rate {
+			t.Errorf("%s: %d, want %d", instance, got, rate)
+		}
+	}
+	if strings.Contains(string(part.LlamaSwap), "speech_sample_rate") {
+		t.Errorf("llama-swap's entry has speech_sample_rate:\n%s", part.LlamaSwap)
 	}
 }
