@@ -34,6 +34,26 @@ const (
         {{- raise_exception('Unexpected reasoning effort') }}`
 	// Qwopus3.6-35B: thinking on or off, no effort.
 	qwopusTemplate = `{%- if enable_thinking is defined and enable_thinking is false %}`
+	// Qwen4-35B-A3B, cut on 2026-12-06: the default is the fallback after
+	// default(none), not an argument to default().
+	qwen4Template = `{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}`
 )
 
 func TestTheEffortsAreWhatTheTemplateAccepts(t *testing.T) {
@@ -45,6 +65,7 @@ func TestTheEffortsAreWhatTheTemplateAccepts(t *testing.T) {
 		{"bonsai", bonsaiTemplate, []string{"none", "low", "medium", "xhigh"}, "xhigh"},
 		{"qwen3.8", qwen38Template, []string{"none", "low", "medium", "high", "xhigh"}, "xhigh"},
 		{"on or off", qwopusTemplate, []string{"none", "medium"}, "medium"},
+		{"qwen4", qwen4Template, []string{"none", "low", "high", "xhigh"}, "high"},
 		{"no thinking", `{{ messages }}`, []string{}, ""},
 		// Efforts it reads but does not list: only on and off are safe.
 		{"unreadable efforts", `{{ reasoning_effort }}{% if enable_thinking %}{% endif %}`, []string{"none", "medium"}, "medium"},

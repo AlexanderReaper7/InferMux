@@ -125,7 +125,9 @@ var (
 	effortCompare = regexp.MustCompile(`reasoning_effort\w*\s*[!=]=\s*['"](\w+)['"]`)
 	effortTuple   = regexp.MustCompile(`reasoning_effort\w*\s+(?:not\s+)?in\s*[(\[]([^)\]]*)[)\]]`)
 	effortDefault = regexp.MustCompile(`reasoning_effort\s*\|\s*default\(\s*['"](\w+)['"]`)
-	quoted        = regexp.MustCompile(`['"](\w+)['"]`)
+	// Qwen4's default(none), then the effort it falls back to.
+	effortFallback = regexp.MustCompile(`reasoning_effort\w*\s+if\s+reasoning_effort\w*\s+is\s+(?:not\s+none|defined)\s+else\s+['"](\w+)['"]`)
+	quoted         = regexp.MustCompile(`['"](\w+)['"]`)
 )
 
 // templateEfforts is what a chat template accepts. llama-server sends "none"
@@ -143,6 +145,8 @@ func templateEfforts(template string) (levels []string, def string) {
 		}
 	}
 	if m := effortDefault.FindStringSubmatch(template); m != nil {
+		def = m[1]
+	} else if m := effortFallback.FindStringSubmatch(template); m != nil {
 		def = m[1]
 	}
 	toggles := strings.Contains(template, "enable_thinking")
