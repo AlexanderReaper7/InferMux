@@ -20,6 +20,10 @@
 // The command always starts. A card that is not clear within -timeout, or a
 // daemon that cannot be reached, is a warning on stderr and the desktop. A
 // daemon that is not running holds nothing.
+//
+// While it holds the card for a command or a Steam game, it also asks Feral
+// GameMode to count that process as a game (0024, 7). No GameMode is a line
+// on stderr, never a reason to hold back the launch.
 package main
 
 import (
@@ -34,6 +38,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/gamemode"
 	"github.com/mostlygeek/llama-swap/internal/hold"
 )
 
@@ -68,12 +73,14 @@ func main() {
 		done()
 		refuse(err)
 	}
+	endGame := game(cmd.Process.Pid)
 	go func() {
 		for s := range signals {
 			cmd.Process.Signal(s)
 		}
 	}()
 	err := cmd.Wait()
+	endGame()
 	done()
 	var exit *exec.ExitError
 	switch {
@@ -129,7 +136,9 @@ func holdSteam(c *hold.Client, root string, timeout time.Duration) int {
 			defer games.Done()
 			say(g.String() + " started")
 			done := take(c, timeout, g.String()+" runs")
+			endGame := game(g.PID)
 			g.Wait(watching)
+			endGame()
 			done()
 			if watching.Err() == nil {
 				say(g.String() + " exited; the card is the warden's again")
@@ -145,6 +154,16 @@ func holdSteam(c *hold.Client, root string, timeout time.Duration) int {
 		return 1
 	}
 	return 0
+}
+
+// game asks GameMode to count pid as a game, and says on stderr why it did
+// not. end takes it back.
+func game(pid int) (end func()) {
+	end, err := gamemode.Register(pid)
+	if err != nil {
+		say("GameMode not requested: " + err.Error())
+	}
+	return end
 }
 
 func handBack(release func(context.Context) error) {

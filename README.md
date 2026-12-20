@@ -123,6 +123,8 @@ It opens a hold, pauses by hand, unloads, and waits up to `-timeout` (10 s) for 
 
 With `-steam` it runs no command and does the same for each game Steam starts, from the start of the game's reaper, Steam's first program of a launch, until the reaper exits (0024, 6). The module's `services.infermux.steam.enable` runs it as the user service `infermux-steam`. It clears the card beside the launch instead of before it: in the one launch measured, the game's own program started 1.67 s after the reaper. A launch option of `infermux-hold -- %command%` still holds that game's launch until the card is clear.
 
+While it holds the card, `infermux-hold` also registers the command, or a Steam game's reaper, with Feral GameMode on the session bus, and takes it back at the exit (0024, 7). Without a session bus or GameMode it says so on stderr and the launch goes ahead.
+
 A key with `class: batch` makes its requests batch. While the verdict is pause such a request gets:
 
 ```
