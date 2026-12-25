@@ -190,10 +190,11 @@ func (a activeModels) qualifyHere(requested string) (string, bool, bool) {
 // WebSocket that names its model in ?model= sent to that model's /upstream/
 // path (0018), then llama-swap (0006). In front of all of it, failover sends a request for a
 // model in failover.yaml through that chain once per place it lists, until
-// one answers (0016).
+// one answers (0016). In front of failover, the key check and the limit on a
+// body (front).
 //
-// A job (0023) sends each attempt through the whole of it, failover first,
-// as a client would. The returned func writes the unfinished jobs to disk,
+// A job (0023) sends each attempt through the whole of it, the key check
+// first, as a client would. The returned func writes the unfinished jobs to disk,
 // then ends the goroutines started here, the warden's loop last. It is
 // called on a shutdown signal before the server stops.
 func startWarden(path, configPath, configDir string, httpServer *http.Server, active func() *server.Server, log *logmon.Monitor) (stop func()) {
@@ -368,7 +369,8 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	}
 	failovers := failover.New(w.Wrap(board.Wrap(recorder.Wrap(admission.Wrap(served)))), cfg.Host, log)
 	failovers.Batch = w.IsBatch
-	jobStore.Serve = failovers
+	served = front(w, failovers)
+	jobStore.Serve = served
 	setFailover := func(routes warden.Failover) {
 		places := make(map[string][]failover.Place, len(routes))
 		for model, route := range routes {
@@ -427,7 +429,7 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	// Outermost, so a deploy's stop refuses every new request before
 	// anything starts work for it (0026).
 	drains := &drain.Drain{RetryAfter: drainRetryAfter}
-	httpServer.Handler = drains.Wrap(failovers)
+	httpServer.Handler = drains.Wrap(served)
 	w.Start()
 	stopControl := func() {}
 	if *flagControlSocket != "" {

@@ -476,26 +476,55 @@ func (w *Warden) comfyTick(res Resources, loaded bool, now time.Time) {
 	w.mu.Unlock()
 }
 
+// Admit is the guard and the key check alone, for what main runs in front of
+// Wrap: failover reads a request's whole body to find its model, and a client
+// with no key must not make InferMux hold one (0006, 4).
+func (w *Warden) Admit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r, ok := w.admit(rw, r); ok {
+			next.ServeHTTP(rw, r)
+		}
+	})
+}
+
+// admit answers a request the guard or the key check refuses, and otherwise
+// returns it with its key. A request is checked once: failover's attempts
+// carry the key it was admitted with.
+func (w *Warden) admit(rw http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	if _, admitted := r.Context().Value(keyContext{}).(namedKey); admitted {
+		return r, true
+	}
+	if refused := w.guard(r); refused != "" {
+		writeJSON(rw, http.StatusForbidden, map[string]string{"detail": refused})
+		return r, false
+	}
+	key, required, known := w.traffic.identify(r)
+	if r.Context().Value(comfyUIListener{}) != nil {
+		key, required, known = w.comfyUIListenerKey(), true, true
+	}
+	if required && !known {
+		if !keyless(r) {
+			rw.Header().Set("WWW-Authenticate", `Basic realm="InferMux"`)
+			writeJSON(rw, http.StatusUnauthorized, map[string]string{"detail": "a key from keys.yaml is needed"})
+			return r, false
+		}
+		// No keyless route reads a body.
+		r.Body, r.ContentLength = http.NoBody, 0
+	}
+	return r.WithContext(context.WithValue(r.Context(), keyContext{}, key)), true
+}
+
 // Wrap puts the warden in front of llama-swap: it answers /warden/*, refuses
 // batch inference during a pause and every local request while the models are
 // off, and tracks every inference request until its response has been written.
 func (w *Warden) Wrap(next http.Handler) http.Handler {
 	api := w.api()
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if refused := w.guard(r); refused != "" {
-			writeJSON(rw, http.StatusForbidden, map[string]string{"detail": refused})
+		r, ok := w.admit(rw, r)
+		if !ok {
 			return
 		}
-		key, required, known := w.traffic.identify(r)
-		if r.Context().Value(comfyUIListener{}) != nil {
-			key, required, known = w.comfyUIListenerKey(), true, true
-		}
-		if required && !known && !keyless(r) {
-			rw.Header().Set("WWW-Authenticate", `Basic realm="InferMux"`)
-			writeJSON(rw, http.StatusUnauthorized, map[string]string{"detail": "a key from keys.yaml is needed"})
-			return
-		}
-		r = r.WithContext(context.WithValue(r.Context(), keyContext{}, key))
+		key, _ := r.Context().Value(keyContext{}).(namedKey)
 		if strings.HasPrefix(r.URL.Path, "/warden/") {
 			api.ServeHTTP(rw, r)
 			return

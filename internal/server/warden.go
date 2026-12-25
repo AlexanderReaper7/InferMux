@@ -1,6 +1,10 @@
 package server
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"sort"
 
@@ -114,4 +118,27 @@ func (s *Server) ClearCaptures() int {
 	n := s.metrics.captureCache.Size()
 	s.metrics.captureCache.Clear()
 	return n
+}
+
+// ReadBody reads r's whole body, up to the limit the model routes have, and
+// puts it back. A longer one is llama-swap's own refusal of it; status is 0
+// otherwise. A body that breaks off is left for the route to answer.
+func ReadBody(w http.ResponseWriter, r *http.Request) (status int, message string) {
+	if r.Body == nil {
+		return 0, ""
+	}
+	refusal := bodyTooLarge()
+	if r.ContentLength > maxRequestBodySize {
+		return refusal.status, refusal.message
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+	body, err := io.ReadAll(r.Body)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		return refusal.status, refusal.message
+	case err == nil:
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	return 0, ""
 }

@@ -1,6 +1,6 @@
 // Package failover sends a request for a model to the first place in its
-// list that answers (0016). It is the outermost handler: each attempt goes
-// through the whole stack with the model renamed to that place, zbox/<model>
+// list that answers (0016). It sits behind the key check alone: each attempt
+// goes through the whole stack with the model renamed to that place, zbox/<model>
 // or a local name, so the warden gates and checks the allow list of each
 // attempt as of a request for that name, and a local fallback is gated by
 // this host's card as any local request is (0009).
