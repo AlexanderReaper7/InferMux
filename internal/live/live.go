@@ -52,7 +52,11 @@ type Entry struct {
 	// no more of its reply. The sizes, times and status stay.
 	Wiped bool `json:"wiped,omitempty"`
 
-	tail []byte // the reply's last bytes, an unfinished UTF-8 character
+	// reply is Response while the board holds the entry; copy fills Response
+	// in. Appending to a string copied the whole reply for every token, under
+	// the board's lock: 31.4 GB over a reply of 16,000 tokens (2026-12-26).
+	reply strings.Builder
+	tail  []byte // the reply's last bytes, an unfinished UTF-8 character
 }
 
 // Event is one message to a follower. Type is its SSE event name.
@@ -163,7 +167,8 @@ func (b *Board) snapshot() []Entry {
 
 func (e *Entry) copy() Entry {
 	c := *e
-	c.tail = nil
+	c.Response = e.reply.String() // shares the builder's bytes, copies none
+	c.reply, c.tail = strings.Builder{}, nil
 	return c
 }
 
@@ -232,7 +237,7 @@ func (b *Board) write(e *Entry, p []byte) {
 	}
 	data := append(e.tail, p...)
 	cut := complete(data)
-	if len(e.Response)+cut > b.limit() {
+	if e.reply.Len()+cut > b.limit() {
 		e.ResponseTruncated = true
 		e.tail = nil
 		return
@@ -242,7 +247,7 @@ func (b *Board) write(e *Entry, p []byte) {
 		return
 	}
 	s := string(data[:cut])
-	e.Response += s
+	e.reply.WriteString(s)
 	b.send(Event{"chunk", Chunk{ID: e.ID, Text: s}})
 }
 
@@ -255,7 +260,8 @@ func (b *Board) Wipe() int {
 	n := 0
 	for _, list := range [][]*Entry{b.finished, b.running} {
 		for _, e := range list {
-			e.Request, e.Response, e.tail, e.Wiped = "", "", nil, true
+			e.Request, e.tail, e.Wiped = "", nil, true
+			e.reply.Reset()
 			n++
 		}
 	}
@@ -283,7 +289,7 @@ func (b *Board) end(e *Entry, start time.Time) {
 	defer b.mu.Unlock()
 	if len(e.tail) > 0 {
 		s := string(e.tail)
-		e.Response += s
+		e.reply.WriteString(s)
 		e.tail = nil
 		b.send(Event{"chunk", Chunk{ID: e.ID, Text: s}})
 	}

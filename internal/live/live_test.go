@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -226,6 +228,64 @@ func TestLive_BodiesPastTheLimitAreCut(t *testing.T) {
 	}
 	if !e.ResponseTruncated || e.Response != "1234567890" || e.ResponseBytes != 13 {
 		t.Fatalf("response %q truncated %v, %d bytes", e.Response, e.ResponseTruncated, e.ResponseBytes)
+	}
+}
+
+// token is one chunk of a streamed chat reply, about 270 bytes, as
+// llama-server writes one per token.
+const token = `data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":" the"}}],"created":1766690000,"id":"chatcmpl-0a1b2c3d4e5f60718293a4b5c6d7e8f9","model":"Qwen4-35B-A3B","system_fingerprint":"b9999-abcdef0","object":"chat.completion.chunk"}` + "\n\n"
+
+// discard is a client that keeps nothing, so only the board's memory counts.
+type discard struct{ h http.Header }
+
+func (d discard) Header() http.Header         { return d.h }
+func (d discard) WriteHeader(int)             {}
+func (d discard) Write(p []byte) (int, error) { return len(p), nil }
+
+// reply streams tokens chunks through b.
+func reply(b *Board, tokens int) {
+	b.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "text/event-stream")
+		for range tokens {
+			io.WriteString(rw, token)
+		}
+	})).ServeHTTP(discard{http.Header{}}, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}")))
+}
+
+func TestLive_AReplysCostGrowsWithItsLength(t *testing.T) {
+	const tokens = 4000
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	reply(board(), tokens)
+	runtime.ReadMemStats(&after)
+	// About 9 times the reply when each token is copied a few times over,
+	// about 2000 times when each token copies the reply before it.
+	if got, limit := after.TotalAlloc-before.TotalAlloc, uint64(50*tokens*len(token)); got > limit {
+		t.Fatalf("a reply of %d KiB allocated %d KiB, want at most %d", tokens*len(token)>>10, got>>10, limit>>10)
+	}
+}
+
+func TestLive_ASnapshotKeepsWhatItSaw(t *testing.T) {
+	b := board()
+	var during []Entry
+	b.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		io.WriteString(rw, "first")
+		during = b.Snapshot()
+		io.WriteString(rw, " second")
+	})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader("{}")))
+	if got := b.Snapshot()[0].Response; during[0].Response != "first" || got != "first second" {
+		t.Fatalf("during %q, after %q", during[0].Response, got)
+	}
+}
+
+func BenchmarkLive_Reply(b *testing.B) {
+	for _, tokens := range []int{500, 2000, 8000, 16000} {
+		b.Run(strconv.Itoa(tokens), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				reply(board(), tokens)
+			}
+		})
 	}
 }
 
