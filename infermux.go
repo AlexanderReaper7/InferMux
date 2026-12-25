@@ -140,7 +140,7 @@ func (a activeModels) Qualify(r *http.Request) (string, bool, bool) {
 		}
 		return a.host + "/" + model, true, ok
 	}
-	requested, err := swaputil.ExtractModel(r)
+	requested, err := swaputil.RequestedModel(r)
 	if err != nil || requested == "" {
 		return "", false, false
 	}

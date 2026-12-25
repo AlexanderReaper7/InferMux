@@ -217,7 +217,7 @@ func (rt *Router) Target(r *http.Request) (hostName, model string, ok bool) {
 		model, _, _ = strings.Cut(after, "/")
 		return name, model, model != ""
 	}
-	requested, err := swaputil.ExtractModel(r)
+	requested, err := swaputil.RequestedModel(r)
 	if err != nil || requested == "" {
 		return "", "", false
 	}
@@ -306,14 +306,14 @@ func rewrite(r *http.Request, hostName, model string) (*http.Request, error) {
 		return out, nil
 	}
 	out.Body = r.Body
-	requested, err := swaputil.ExtractModel(out)
+	requested, err := swaputil.RequestedModel(out)
 	if err != nil {
 		return nil, err
 	}
 	if requested == model {
 		return out, nil
 	}
-	return swaputil.ReplaceRequestModel(out, requested, model)
+	return swaputil.RenameModel(out, requested, model)
 }
 
 // newTransport is one host's connections. IdleConnTimeout is longer than

@@ -140,8 +140,10 @@ func (rec *Recorder) Wrap(next http.Handler) http.Handler {
 			next.ServeHTTP(rw, r)
 			return
 		}
-		// Counted before Model reads it. Whoever reads the body first puts
-		// back a copy, so each byte passes the counter once.
+		// Whoever reads the body first puts back a copy, so each byte passes
+		// the counter once. A request refused before its model reads the body
+		// has the length it declared.
+		declared := r.ContentLength
 		body := &counter{ReadCloser: r.Body}
 		r.Body = body
 		model, here := rec.Model(r)
@@ -156,7 +158,7 @@ func (rec *Recorder) Wrap(next http.Handler) http.Handler {
 			client = rec.Client(r)
 		}
 		out := w.request(model, client, r.URL.Path)
-		out.RequestBytes = body.n
+		out.RequestBytes = max(body.n, declared)
 		rec.add(out)
 	})
 }

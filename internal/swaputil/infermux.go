@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+
+	"github.com/mostlygeek/llama-swap/internal/named"
 )
 
 // InferMux: the warden in front of llama-swap cancels a request's context
@@ -26,4 +28,22 @@ func answerCut(w http.ResponseWriter, r *http.Request) bool {
 	}
 	SendError(w, r, answer)
 	return true
+}
+
+// RequestedModel is the model noted for r, or ExtractModel's for a request
+// that did not come through InferMux's front (0006, 4).
+func RequestedModel(r *http.Request) (string, error) {
+	if model, ok := named.Model(r); ok {
+		return model, nil
+	}
+	return ExtractModel(r)
+}
+
+// RenameModel is ReplaceRequestModel, with the new name noted.
+func RenameModel(r *http.Request, model, replacement string) (*http.Request, error) {
+	out, err := ReplaceRequestModel(r, model, replacement)
+	if err != nil {
+		return out, err
+	}
+	return named.With(out, replacement), nil
 }

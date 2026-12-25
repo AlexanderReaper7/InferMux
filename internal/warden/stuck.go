@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mostlygeek/llama-swap/internal/named"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -369,6 +370,7 @@ func (w *Warden) unstick(rw http.ResponseWriter, r *http.Request, key namedKey, 
 			return r, model, true, false
 		}
 		w.log.Warnf("Stuck agent on %s (%s): %d replies added nothing new, repeating %s; this reply goes to %s", model, who, rep.streak, rep.repeated, target)
+		r = named.With(r, cfg.EscalateTo)
 	case annotateStuck:
 		w.log.Warnf("Stuck agent on %s (%s): %d replies added nothing new, repeating %s; noted, with DRY", model, who, rep.streak, rep.repeated)
 	}

@@ -139,6 +139,20 @@ func TestBothBodiesAreCountedOnce(t *testing.T) {
 	}
 }
 
+// The gates after the recorder can refuse a request before its body is read.
+func TestARefusedRequestHasTheLengthItDeclared(t *testing.T) {
+	rec := recorder(&clock{t: time.Unix(1000, 0)})
+	rec.Model = func(*http.Request) (string, bool) { return "strix/qwen", true }
+	h := rec.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	request := `{"model":"qwen"}`
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(request)))
+	if r := rec.Recent()[0]; r.RequestBytes != int64(len(request)) || r.Status != 503 {
+		t.Errorf("request %d of %d bytes, status %d", r.RequestBytes, len(request), r.Status)
+	}
+}
+
 // OpenRouter sends usage and no timings: the decode rate is the client's,
 // the tokens after the first over the time after it.
 func TestACloudReplysRateIsTheClients(t *testing.T) {

@@ -4,7 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/mostlygeek/llama-swap/internal/named"
 )
 
 // marker is a recorder of the kind MarkClientClosed is given.
@@ -54,5 +57,25 @@ func TestACancelWithAnHTTPErrorIsAnswered(t *testing.T) {
 	m = &marker{ResponseRecorder: httptest.NewRecorder()}
 	if MarkClientClosed(m, WithClientContext(httptest.NewRequest(http.MethodPost, "/", nil))) || m.started {
 		t.Error("a live request was answered")
+	}
+}
+
+// A request whose model is noted is not read again, and a rename is noted.
+func TestANotedModelIsTheOneEveryLayerSees(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"in-the-body"}`))
+	r.Header.Set("Content-Type", "application/json")
+	if model, err := RequestedModel(r); err != nil || model != "in-the-body" {
+		t.Fatalf("with nothing noted: %q, %v", model, err)
+	}
+	if model, err := RequestedModel(named.With(r, "noted")); err != nil || model != "noted" {
+		t.Fatalf("noted: %q, %v", model, err)
+	}
+	out, err := RenameModel(named.With(r, "in-the-body"), "in-the-body", "renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noted, _ := RequestedModel(out)
+	if read, err := ExtractModel(out); err != nil || noted != "renamed" || read != "renamed" {
+		t.Fatalf("renamed: noted %q, body %q, %v", noted, read, err)
 	}
 }

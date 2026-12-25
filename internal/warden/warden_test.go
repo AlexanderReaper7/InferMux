@@ -75,6 +75,10 @@ func (m *fakeModels) QualifyName(name string) (string, bool) {
 	return "this/" + name, true
 }
 
+func (m *fakeModels) Dispatched(r *http.Request) bool {
+	return strings.HasPrefix(r.URL.Path, "/upstream/")
+}
+
 // gpu is a request on the GPU, as every local one is outside the one config.
 var gpu = []string{DeviceGPU}
 

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/mostlygeek/llama-swap/internal/named"
 )
 
 // Path is the one route encoded: OpenAI's speech endpoint, llama-swap's
@@ -76,7 +78,7 @@ func (e *Encoder) Wrap(next http.Handler) http.Handler {
 			http.Error(rw, "infermux: a speech request's body is at most 32 MiB", http.StatusRequestEntityTooLarge)
 			return
 		}
-		body, rate, ok := e.rewrite(raw)
+		body, rate, ok := e.rewrite(r, raw)
 		if !ok {
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			next.ServeHTTP(rw, r)
@@ -89,7 +91,7 @@ func (e *Encoder) Wrap(next http.Handler) http.Handler {
 // rewrite is the body the model is asked with, when raw asks for opus for
 // a local model: raw PCM streamed when the model declares its rate, a WAV
 // otherwise. Every other field goes as the client sent it.
-func (e *Encoder) rewrite(raw []byte) ([]byte, int, bool) {
+func (e *Encoder) rewrite(r *http.Request, raw []byte) ([]byte, int, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		return nil, 0, false
@@ -100,6 +102,12 @@ func (e *Encoder) rewrite(raw []byte) ([]byte, int, bool) {
 	}
 	if json.Unmarshal(fields["model"], &model) != nil {
 		return nil, 0, false
+	}
+	// The name the warden checked, where a body has two: it reads the first,
+	// and Unmarshal keeps the last.
+	if checked, ok := named.Model(r); ok {
+		model = checked
+		fields["model"], _ = json.Marshal(model)
 	}
 	rate, local := e.Model(model)
 	if !local {

@@ -1,9 +1,7 @@
 package server
 
 import (
-	"bytes"
 	"errors"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -120,25 +118,21 @@ func (s *Server) ClearCaptures() int {
 	return n
 }
 
-// ReadBody reads r's whole body, up to the limit the model routes have, and
-// puts it back. A longer one is llama-swap's own refusal of it; status is 0
-// otherwise. A body that breaks off is left for the route to answer.
-func ReadBody(w http.ResponseWriter, r *http.Request) (status int, message string) {
-	if r.Body == nil {
-		return 0, ""
-	}
+// RequestModel is the model r names, read as the model routes read it: from
+// at most as much body, after JSON sent as another type is labelled JSON, and
+// by the same function, so the model InferMux checks is the one llama-swap
+// serves. status is 0, or llama-swap's refusal of a body over the limit. A
+// body with anything else wrong names no model and is left for the route to
+// answer.
+func RequestModel(w http.ResponseWriter, r *http.Request) (model string, status int, message string) {
 	refusal := bodyTooLarge()
-	if r.ContentLength > maxRequestBodySize {
-		return refusal.status, refusal.message
+	if bad := prepareModelBody(w, r); bad != nil && bad.status == refusal.status {
+		return "", refusal.status, refusal.message
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
-	body, err := io.ReadAll(r.Body)
+	model, err := swaputil.ExtractModel(r)
 	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		return refusal.status, refusal.message
-	case err == nil:
-		r.Body = io.NopCloser(bytes.NewReader(body))
+	if errors.As(err, &tooLarge) {
+		return "", refusal.status, refusal.message
 	}
-	return 0, ""
+	return model, 0, ""
 }

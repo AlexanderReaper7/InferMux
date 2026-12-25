@@ -39,6 +39,9 @@ type Models interface {
 	// QualifyName is Qualify for a name as /v1/models lists it, so the list a
 	// key sees and the models it may use follow one allow list.
 	QualifyName(name string) (model string, ok bool)
+	// Dispatched is whether a request that is no inference (isInference)
+	// still reaches a model, and so can start one: a GET to /upstream/.
+	Dispatched(r *http.Request) bool
 }
 
 // Logger is the part of llama-swap's proxy log the warden writes to, so its
@@ -532,7 +535,8 @@ func (w *Warden) Wrap(next http.Handler) http.Handler {
 		// Every request to ComfyUI is a request for its model, a page or a
 		// file too, so a key's allow list covers its outputs (0030).
 		comfy := w.isComfyUI(r)
-		if !isInference(r) && !comfy {
+		inference := comfy || isInference(r)
+		if !inference && !w.models.Dispatched(r) {
 			next.ServeHTTP(rw, r)
 			return
 		}
@@ -554,6 +558,14 @@ func (w *Warden) Wrap(next http.Handler) http.Handler {
 		// and a render's progress frames are not the user's interactive
 		// traffic on the GPU (0030).
 		if comfy && r.Method != http.MethodPost {
+			next.ServeHTTP(rw, r)
+			return
+		}
+		// A GET that reaches a model is held to the key's allow list, and a
+		// batch key's to the pause, as its inference is. An interactive one is
+		// not the user's traffic: dikt's warm-up at each key press must not
+		// hold off an unload.
+		if !inference && (!known || key.Class != Batch) {
 			next.ServeHTTP(rw, r)
 			return
 		}

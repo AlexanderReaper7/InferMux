@@ -78,7 +78,7 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		h.next.ServeHTTP(rw, r)
 		return
 	}
-	model, err := swaputil.ExtractModel(r)
+	model, err := swaputil.RequestedModel(r)
 	h.mu.Lock()
 	places := h.places[model]
 	h.mu.Unlock()
@@ -121,7 +121,7 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		attempt.Body = io.NopCloser(bytes.NewReader(body))
 		attempt.ContentLength = int64(len(body))
 		if name != model {
-			return swaputil.ReplaceRequestModel(attempt, model, name)
+			return swaputil.RenameModel(attempt, model, name)
 		}
 		return attempt, nil
 	}
