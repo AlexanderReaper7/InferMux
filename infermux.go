@@ -309,10 +309,10 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 		return name, ok
 	}
 	recorder := &stats.Recorder{Capacity: 500, Model: servedHere, Client: warden.Client}
-	// Behind the key check like the rest of /warden/: any key can read what
-	// every client sends, as llama-swap's /api/captures already allows (0031).
+	// It shows what every client sends, so a key with an allow list may not
+	// read it (0031).
 	board := &live.Board{Keep: 20, Model: servedHere, Client: warden.Client}
-	w.Handle("GET /warden/live", live.Handler(board))
+	w.Handle("GET /warden/live", warden.Unrestricted(live.Handler(board)))
 	// Wipe is every body this host holds in memory: the board's and
 	// llama-swap's captures. The stats and the activity log hold none.
 	w.Handle("POST /warden/live/wipe", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {

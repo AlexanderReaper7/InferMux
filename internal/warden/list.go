@@ -16,6 +16,19 @@ func Client(r *http.Request) string {
 	return key.name
 }
 
+// Unrestricted refuses a key with an allow list, for a route that shows what
+// every client sends, whatever models the key may use (0031). It goes behind
+// Wrap, as every route Handle adds does.
+func Unrestricted(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if key, _ := r.Context().Value(keyContext{}).(namedKey); key.Allow != nil {
+			writeJSON(rw, http.StatusForbidden, map[string]string{"detail": "key " + key.name + " has an allow list, and " + r.URL.Path + " shows every client's requests"})
+			return
+		}
+		next.ServeHTTP(rw, r)
+	})
+}
+
 // FilterModels drops from /v1/models every model the request's key may not
 // use, named as the gate names it, so a client's picker offers nothing that
 // would answer 403 (0006, 4). It goes inside Wrap, which identifies the key,

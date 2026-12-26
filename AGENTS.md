@@ -62,7 +62,7 @@ e2e/run.sh config.py                                       # only the Config tab
 curl 127.0.0.1:5001/warden/verdict      # what it decided, who has heard it, what is in flight
 curl 127.0.0.1:5001/warden/resources    # a fresh NVML probe
 curl '127.0.0.1:5001/warden/requests?hosts=all'  # the last requests' timings, every host's
-curl -N 127.0.0.1:5001/warden/live      # this host's requests as they run, bodies included (0031)
+curl -N 127.0.0.1:5001/warden/live      # this host's requests as they run, bodies included; a key with an allow list gets 403 (0031)
 curl 127.0.0.1:5001/running             # llama-swap: which models are up
 journalctl -u infermux -f
 ```

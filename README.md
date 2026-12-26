@@ -98,7 +98,7 @@ imx 127.0.0.1:5001/running             # llama-swap: which are up
 imx 127.0.0.1:5001/warden/verdict      # what it decided, who has heard it, what is in flight
 imx 127.0.0.1:5001/warden/resources    # a fresh NVML probe, on purpose
 imx '127.0.0.1:5001/warden/requests?hosts=all'   # the last requests and their timings, every host's
-imx -N 127.0.0.1:5001/warden/live                # this host's requests as they run, bodies included
+imx -N 127.0.0.1:5001/warden/live                # this host's requests as they run, bodies included; 403 for a key with an allow list
 
 # controls; a write needs the X-InferMux header
 imx -XPOST -H 'X-InferMux: cli' 127.0.0.1:5001/warden/manual -d '{"action":"pause"}'   # or resume, auto

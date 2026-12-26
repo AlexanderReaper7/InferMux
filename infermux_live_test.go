@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -217,6 +218,24 @@ func TestAWipeDropsTheBoardsBodiesAndLlamaSwapsCaptures(t *testing.T) {
 	entries, snap := liveSnapshot(t, front.URL)
 	if strings.Contains(snap, "secret") || len(entries) != 1 || !entries[0].Wiped || entries[0].RequestBytes <= 0 || entries[0].ResponseBytes <= 0 || entries[0].Status != 200 {
 		t.Fatalf("board after the wipe: %s", snap)
+	}
+}
+
+// The feed holds every client's prompts, so a key with an allow list may not
+// read it, and any other may, a batch key too.
+func TestLiveIsClosedToAKeyWithAnAllowList(t *testing.T) {
+	g := newFrontRig(t)
+	if rec, _ := g.send("me", ask("POST", chatPath, asJSON, `{"model":"other","messages":[{"role":"user","content":"a private question"}]}`)); rec.Code != 200 {
+		t.Fatalf("the chat answered %d %s", rec.Code, rec.Body)
+	}
+	for key, want := range map[string]int{"may-chat": 403, "me": 200, "nightly": 200} {
+		// The feed lasts until its reader leaves, and this one has left.
+		ctx, leave := context.WithCancel(t.Context())
+		leave()
+		rec, _ := g.send(key, ask("GET", "/warden/live", "", "").WithContext(ctx))
+		if shown := strings.Contains(rec.Body.String(), "a private question"); rec.Code != want || shown != (want == 200) {
+			t.Errorf("%s: answered %d, the question shown %v, want %d", key, rec.Code, shown, want)
+		}
 	}
 }
 
