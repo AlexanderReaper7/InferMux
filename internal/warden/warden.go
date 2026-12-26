@@ -532,6 +532,12 @@ func (w *Warden) Wrap(next http.Handler) http.Handler {
 			api.ServeHTTP(rw, r)
 			return
 		}
+		// llama-swap's captures hold the last requests of every client, as
+		// the live feed does, so the same keys may read them (0031).
+		if strings.HasPrefix(r.URL.Path, "/api/captures/") {
+			Unrestricted(next).ServeHTTP(rw, r)
+			return
+		}
 		// Every request to ComfyUI is a request for its model, a page or a
 		// file too, so a key's allow list covers its outputs (0030).
 		comfy := w.isComfyUI(r)
