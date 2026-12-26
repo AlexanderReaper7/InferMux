@@ -86,7 +86,7 @@ in
   pname = "infermux";
   inherit version src;
 
-  vendorHash = "sha256-DLvALZ22lKj4uaqiMc58RR8ENe0zctAnDUB9UKBq0Hg=";
+  vendorHash = "sha256-+h7cPIHZTv4zLg9QDzd4C/GGNQR/unLgP6L5sH0jyKI=";
 
   subPackages = [
     "."
