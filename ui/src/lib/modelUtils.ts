@@ -1,4 +1,5 @@
 import type { Model } from "./types";
+import { apiUrl } from "./apiPath";
 
 export interface GroupedModels {
   local: Model[];
@@ -23,6 +24,8 @@ export interface ModelMatcher {
   inputModalities?: string[];
   /** Model must produce at least one of these output modalities. */
   outputModalities?: string[];
+  /** Model must not report any of these capabilities. */
+  excludeCapabilities?: string[];
 }
 
 /** One row of the model selector's dropdown. */
@@ -38,8 +41,9 @@ export interface ModelOption {
 }
 
 export function modelServerPath(modelId: string): string {
-  if (modelId === "comfyui_auto") return "/comfyui/";
-  return `/upstream/${encodeURIComponent(modelId)}/`;
+  if (modelId === "comfyui_auto") return apiUrl("/comfyui/");
+  if (modelId === "audiocpp_auto") return apiUrl("/audiocpp/");
+  return apiUrl(`/upstream/${encodeURIComponent(modelId)}/`);
 }
 
 export function matchesCapabilities(model: Model, required: string[], matchAny = false): boolean {
@@ -57,7 +61,8 @@ export function isEmptyMatcher(matcher?: ModelMatcher): boolean {
   if (!matcher) return true;
   return !matcher.capabilities?.length
     && !matcher.inputModalities?.length
-    && !matcher.outputModalities?.length;
+    && !matcher.outputModalities?.length
+    && !matcher.excludeCapabilities?.length;
 }
 
 function hasAnyModality(reported: string[] | undefined, wanted: string[]): boolean {
@@ -66,11 +71,25 @@ function hasAnyModality(reported: string[] | undefined, wanted: string[]): boole
   return wanted.some((modality) => reported.includes(modality));
 }
 
+function hasExcludedCapability(model: Model, excluded: string[]): boolean {
+  if (!excluded.length) return false;
+  const caps = model.capabilities as Record<string, boolean> | undefined;
+  if (!caps) return false;
+  return excluded.some((cap) => caps[cap] === true);
+}
+
 /** True when the model satisfies everything the matcher asks for. */
 export function matchesModel(model: Model, matcher?: ModelMatcher): boolean {
   if (!matcher || isEmptyMatcher(matcher)) return true;
-  const { capabilities = [], matchAny = false, inputModalities = [], outputModalities = [] } = matcher;
+  const {
+    capabilities = [],
+    matchAny = false,
+    inputModalities = [],
+    outputModalities = [],
+    excludeCapabilities = [],
+  } = matcher;
   if (!matchesCapabilities(model, capabilities, matchAny)) return false;
+  if (hasExcludedCapability(model, excludeCapabilities)) return false;
   if (!hasAnyModality(model.modalities?.in, inputModalities)) return false;
   if (!hasAnyModality(model.modalities?.out, outputModalities)) return false;
   return true;
@@ -107,7 +126,12 @@ export const MODEL_GROUP_PEERS = "Peers";
 
 function optionsFor(models: Model[], group: string, withAliases: boolean): ModelOption[] {
   const options: ModelOption[] = [];
+  // Reserve model IDs so a redundant alias cannot hide a model's own row.
+  const modelIDs = new Set(models.map((model) => model.id));
+  const seen = new Set<string>();
   for (const model of models) {
+    if (seen.has(model.id)) continue;
+    seen.add(model.id);
     options.push({
       value: model.id,
       group,
@@ -115,6 +139,8 @@ function optionsFor(models: Model[], group: string, withAliases: boolean): Model
     });
     if (!withAliases) continue;
     for (const alias of model.aliases ?? []) {
+      if (modelIDs.has(alias) || seen.has(alias)) continue;
+      seen.add(alias);
       options.push({ value: alias, group, aliasOf: model.id });
     }
   }
@@ -155,4 +181,36 @@ export function filterModelOptions(options: ModelOption[], query: string): Model
     const haystack = `${option.value} ${option.name ?? ""} ${option.aliasOf ?? ""}`.toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
+}
+
+export interface PeerModelGroup {
+  peerID: string;
+  models: Model[];
+}
+
+/**
+ * Groups peer models by peer, peers and models in locale-aware numeric order.
+ * Local models (no peerID) are skipped.
+ */
+export function groupModelsByPeer(models: Model[]): PeerModelGroup[] {
+  const byPeer = new Map<string, Model[]>();
+  for (const model of models) {
+    if (!model.peerID) continue;
+    const group = byPeer.get(model.peerID);
+    if (group) group.push(model);
+    else byPeer.set(model.peerID, [model]);
+  }
+  const compare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
+  return [...byPeer.entries()]
+    .sort(([a], [b]) => compare(a, b))
+    .map(([peerID, peerModels]) => ({
+      peerID,
+      models: peerModels.sort((a, b) => compare(a.id, b.id)),
+    }));
+}
+
+/** A peer model's ID without its "<peer>/" prefix, for lists already grouped by peer. */
+export function peerLocalModelID(model: Model): string {
+  const prefix = `${model.peerID}/`;
+  return model.peerID && model.id.startsWith(prefix) ? model.id.slice(prefix.length) : model.id;
 }

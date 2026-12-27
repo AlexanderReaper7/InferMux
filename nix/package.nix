@@ -23,7 +23,7 @@
 let
   version = "0.4.0";
   # The llama-swap release last merged in. Bump it with the merge.
-  upstream = "262";
+  upstream = "285";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -33,8 +33,6 @@ let
       # Every Go file by its extension, the root's included, so a new one
       # is never left out of the build and its tests.
       (lib.fileset.fileFilter (file: file.hasExt "go") ../.)
-      ../config-schema.json
-      ../config.example.yaml
       ../warden.example.yaml
       # The e2e runs' check of the card, which e2e/loadcheck_test.go runs.
       ../e2e/load-check.sh
@@ -73,7 +71,7 @@ let
     pname = "llama-swap-ui";
     inherit version src;
     sourceRoot = "${src.name}/ui";
-    npmDepsHash = "sha256-lmhRJ8275PIQ+7vHdr9aZ31lYeXUkXrWnlvuwOadjRQ=";
+    npmDepsHash = "sha256-0D8njxxPXK+sa+cJfEMHQ9UrF6coflHYIlMZpQ5nudI=";
     postPatch = ''
       substituteInPlace vite.config.ts \
         --replace-fail "../internal/server/ui_dist" "${placeholder "out"}/ui_dist"
@@ -86,7 +84,7 @@ in
   pname = "infermux";
   inherit version src;
 
-  vendorHash = "sha256-+h7cPIHZTv4zLg9QDzd4C/GGNQR/unLgP6L5sH0jyKI=";
+  vendorHash = "sha256-YQSJ++pB8gGwZlV492+mipa6GIFLDq6W6RITjvutwDE=";
 
   subPackages = [
     "."

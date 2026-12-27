@@ -17,13 +17,13 @@ import (
 // that name (internal/named). A request that names its model in its path has
 // no body to look in and streams through at any size, as an upload to ComfyUI
 // does, and the /warden/ routes read their own.
-func front(w *warden.Warden, next http.Handler) http.Handler {
+func front(w *warden.Warden, active func() *server.Server, next http.Handler) http.Handler {
 	return w.Admit(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		model := ""
 		if !isComfyUIPath(r) && !strings.HasPrefix(r.URL.Path, "/upstream/") && !strings.HasPrefix(r.URL.Path, "/warden/") {
 			var status int
 			var message string
-			if model, status, message = server.RequestModel(rw, r); status != 0 {
+			if model, status, message = active().RequestModel(rw, r); status != 0 {
 				swaputil.SendResponse(rw, r, status, message)
 				return
 			}

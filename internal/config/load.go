@@ -11,6 +11,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// LoadConfigFromReader expands macros, applies defaults, and validates the
+// configuration, normalizing legacy and selected router settings.
 func LoadConfigFromReader(r io.Reader) (Config, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -46,6 +48,7 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		CaptureBuffer:      5,
 		GlobalTTL:          0,
 		UnloadTimeout:      DEFAULT_UNLOAD_TIMEOUT,
+		MaxRequestBodyMB:   DEFAULT_MAX_REQUEST_BODY_MB,
 		UI: UIConfig{Activity: UIActivityConfig{SessionID: []string{
 			"X-Session-ID",
 			"X-Litellm-Session-Id",
@@ -91,10 +94,14 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		return Config{}, fmt.Errorf("globalConcurrencyLimit must be >= 0")
 	}
 
+	if config.MaxRequestBodyMB < 1 {
+		return Config{}, fmt.Errorf("maxRequestBodyMB must be >= 1")
+	}
+
 	config.UI.Activity.SessionID = normalizeHeaderNames(config.UI.Activity.SessionID)
 
 	if config.Store != nil {
-		if err := validateStorePath(config.Store.Path); err != nil {
+		if err := validateStore(config.Store); err != nil {
 			return Config{}, err
 		}
 	}
@@ -103,6 +110,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	// matches common static-asset suffixes so they do not trigger a swap.
 	if len(config.Upstream.IgnorePaths) == 0 {
 		config.Upstream.IgnorePaths = DefaultUpstreamIgnorePaths()
+	}
+
+	if err := config.UI.Session.Validate(); err != nil {
+		return Config{}, fmt.Errorf("ui.session.%w", err)
 	}
 
 	if err := config.Security.CORS.Validate(); err != nil {
@@ -117,6 +128,12 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	config.aliases = make(map[string]string)
 	for modelName, modelConfig := range config.Models {
 		for _, alias := range modelConfig.Aliases {
+			if alias == modelName {
+				return Config{}, fmt.Errorf("model %s alias must not equal its own model ID", modelName)
+			}
+			if _, found := config.Models[alias]; found {
+				return Config{}, fmt.Errorf("model %s alias %q conflicts with an existing model ID", modelName, alias)
+			}
 			if _, found := config.aliases[alias]; found {
 				return Config{}, fmt.Errorf("duplicate alias %s found in model: %s", alias, modelName)
 			}
@@ -161,6 +178,12 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		if err := modelConfig.Capabilities.Validate(); err != nil {
 			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
 		}
+		if err := validateModelCapacity(modelConfig); err != nil {
+			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
+		}
+		if err := modelConfig.Timeouts.Validate(); err != nil {
+			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
+		}
 
 		// Auto-register setParamsByID keys as aliases (skip the model's own ID)
 		for key := range modelConfig.Filters.SetParamsByID {
@@ -195,19 +218,23 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	// Normalize routing config. The legacy top-level `matrix`/`groups` keys and
 	// the new `routing.router` block are mutually exclusive: a config may use
 	// either style, never both.
-	hasTopLevel := config.Matrix != nil || len(config.Groups) > 0
+	hasTopLevel := config.Matrix != nil || config.Groups != nil
 	rtr := config.Routing.Router
-	hasRouting := rtr.Use != "" || rtr.Settings.Matrix != nil || len(rtr.Settings.Groups) > 0
+	hasRouting := rtr.Use != "" || rtr.Settings.Matrix != nil || len(rtr.Settings.Groups) > 0 || rtr.Settings.Capacity != nil
 
 	if hasTopLevel && hasRouting {
 		return Config{}, fmt.Errorf("config uses both the legacy top-level 'matrix'/'groups' keys and the new 'routing.router' block; please migrate the top-level keys into 'routing.router' and remove them")
 	}
 
 	if !hasTopLevel {
-		// Both groups and matrix may be defined under routing.router.settings;
+		// Multiple engines may be defined under routing.router.settings;
 		// routing.router.use selects which one is active, so there is no conflict.
 		rs := config.Routing.Router.Settings
 		switch config.Routing.Router.Use {
+		case "capacity":
+			if err := ValidateCapacity(rs.Capacity, config.Models); err != nil {
+				return Config{}, fmt.Errorf("routing.router.settings.capacity: %w", err)
+			}
 		case "matrix":
 			if rs.Matrix == nil {
 				return Config{}, fmt.Errorf("routing.router.use is 'matrix' but routing.router.settings.matrix is not set")
@@ -216,7 +243,7 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		case "group", "":
 			config.Groups = rs.Groups
 		default:
-			return Config{}, fmt.Errorf("routing.router.use: unknown router %q (valid: group, matrix)", config.Routing.Router.Use)
+			return Config{}, fmt.Errorf("routing.router.use: unknown router %q (valid: group, matrix, capacity)", config.Routing.Router.Use)
 		}
 	}
 
@@ -229,7 +256,7 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		if err := ValidateMatrix(config.Matrix, config.Models); err != nil {
 			return Config{}, fmt.Errorf("matrix: %w", err)
 		}
-	} else {
+	} else if rtr.Use != "capacity" {
 		config = AddDefaultGroupToConfig(config)
 
 		// Validate group members
@@ -241,6 +268,16 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 					return Config{}, fmt.Errorf("duplicate model member %s found in group: %s", member, groupID)
 				}
 				prevSet[member] = true
+
+				// groups are keyed by model ID; an alias member would leave its
+				// model in the default group without an error, and any other
+				// unknown member would stop the group router at startup
+				if _, isModel := config.Models[member]; !isModel {
+					if realName, isAlias := config.RealModelName(member); isAlias {
+						return Config{}, fmt.Errorf("model member %s in group %s is an alias of %s, use the model ID", member, groupID, realName)
+					}
+					return Config{}, fmt.Errorf("model member %s in group %s is not a defined model", member, groupID)
+				}
 
 				if existingGroup, exists := memberUsage[member]; exists {
 					return Config{}, fmt.Errorf("model member %s is used in multiple groups: %s and %s", member, existingGroup, groupID)
@@ -255,7 +292,7 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	// compiled matrix program stays in one place.
 	if config.Matrix != nil {
 		config.Routing.Router.Use = "matrix"
-	} else {
+	} else if rtr.Use != "capacity" {
 		config.Routing.Router.Use = "group"
 	}
 	config.Routing.Router.Settings.Matrix = config.Matrix
@@ -267,10 +304,20 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if config.Routing.Scheduler.Use != "fifo" {
 		return Config{}, fmt.Errorf("routing.scheduler.use: unknown scheduler %q (valid: fifo)", config.Routing.Scheduler.Use)
 	}
-	for modelID := range config.Routing.Scheduler.Settings.Fifo.Priority {
-		if _, found := config.RealModelName(modelID); !found {
-			return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+	if priority := config.Routing.Scheduler.Settings.Fifo.Priority; len(priority) > 0 {
+		// the scheduler looks up priorities by model ID, so resolve aliases
+		byID := make(map[string]int, len(priority))
+		for modelID, p := range priority {
+			realID, found := config.RealModelName(modelID)
+			if !found {
+				return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+			}
+			if _, dup := byID[realID]; dup {
+				return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority lists model %q more than once (by ID or alias)", realID)
+			}
+			byID[realID] = p
 		}
+		config.Routing.Scheduler.Settings.Fifo.Priority = byID
 	}
 
 	// Clean up hooks preload
@@ -296,12 +343,18 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		if strings.Contains(apikey, " ") {
 			return Config{}, fmt.Errorf("apiKeys[%d]: api key cannot contain spaces", i)
 		}
-		config.RequiredAPIKeys[i] = apikey
+	}
+	if err := validateAuth(config); err != nil {
+		return Config{}, err
+	}
+	if err := validateGrantHooks(config); err != nil {
+		return Config{}, err
 	}
 
 	if err := ValidatePeerNamespace(config); err != nil {
 		return Config{}, err
 	}
+	config.peerModels = newPeerModels(config)
 
 	if err := validateSelectors(config); err != nil {
 		return Config{}, err
@@ -365,4 +418,19 @@ func normalizeHeaderNames(names []string) []string {
 		normalized = append(normalized, name)
 	}
 	return normalized
+}
+
+// validateStore checks the store section: store.path must be a writable file
+// location, and so must the captures file derived from it when captures are
+// persisted.
+func validateStore(st *Store) error {
+	if err := validateStorePath("store.path", strings.TrimSpace(st.Path)); err != nil {
+		return err
+	}
+	if capturesPath := st.CapturesPath(); capturesPath != "" {
+		if err := validateStorePath("store.persistCaptures", capturesPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }

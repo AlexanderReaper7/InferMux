@@ -116,7 +116,9 @@ type Monitor struct {
 	dropped     atomic.Uint64
 	// sequence is protected by bufferMu. Subscription and queueing a write
 	// share that lock so delayed broadcasts cannot become new live logs.
-	sequence uint64
+	sequence      uint64
+	closed        bool // guarded by bufferMu
+	broadcastDone chan struct{}
 
 	level      Level
 	prefix     string
@@ -129,13 +131,14 @@ func New() *Monitor {
 
 func NewWriter(stdout io.Writer) *Monitor {
 	m := &Monitor{
-		eventbus:    event.NewDispatcherConfig(1000),
-		buffer:      nil,
-		stdout:      stdout,
-		broadcastCh: make(chan DataEvent, 1024),
-		level:       LevelInfo,
-		prefix:      "",
-		timeFormat:  "",
+		eventbus:      event.NewDispatcherConfig(1000),
+		buffer:        nil,
+		stdout:        stdout,
+		broadcastCh:   make(chan DataEvent, 1024),
+		broadcastDone: make(chan struct{}),
+		level:         LevelInfo,
+		prefix:        "",
+		timeFormat:    "",
 	}
 	go m.broadcastLoop()
 	return m
@@ -152,7 +155,10 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 	}
 
 	w.bufferMu.Lock()
-	defer w.bufferMu.Unlock()
+	if w.closed {
+		w.bufferMu.Unlock()
+		return n, nil
+	}
 	if w.buffer == nil {
 		w.buffer = newCircularBuffer(BufferSize)
 	}
@@ -172,6 +178,7 @@ func (w *Monitor) Write(p []byte) (n int, err error) {
 		// below.
 		w.dropped.Add(uint64(len(p)))
 	}
+	w.bufferMu.Unlock()
 	return n, nil
 }
 
@@ -195,6 +202,9 @@ func (w *Monitor) Clear() {
 func (w *Monitor) OnLogData(callback func(data []byte)) context.CancelFunc {
 	w.bufferMu.Lock()
 	defer w.bufferMu.Unlock()
+	if w.closed {
+		return func() {}
+	}
 	after := w.sequence
 	return event.Subscribe(w.eventbus, func(e DataEvent) {
 		if e.sequence > after {
@@ -203,11 +213,29 @@ func (w *Monitor) OnLogData(callback func(data []byte)) context.CancelFunc {
 	})
 }
 
+// Close stops live broadcasts and releases history and queued log data.
+// It is safe to call concurrently with Write, subscriptions and other Close
+// calls. Later writes still reach stdout, but are not retained or broadcast.
+func (w *Monitor) Close() error {
+	w.bufferMu.Lock()
+	if !w.closed {
+		w.closed = true
+		w.buffer = nil
+		// Unblock a Publish waiting on a slow subscriber before joining the loop.
+		w.eventbus.Close()
+		close(w.broadcastCh)
+	}
+	w.bufferMu.Unlock()
+	<-w.broadcastDone
+	return nil
+}
+
 // broadcastLoop is the only place that publishes to the (backpressuring)
 // event bus. If subscribers are slow it blocks here, never on Write. Before
 // delivering a message it flushes any pending dropped-byte count as an
 // in-stream marker so the UI shows where the gap is.
 func (w *Monitor) broadcastLoop() {
+	defer close(w.broadcastDone)
 	for msg := range w.broadcastCh {
 		if dropped := w.dropped.Swap(0); dropped > 0 {
 			notice := fmt.Appendf(nil, "\n— %d bytes dropped —\n", dropped)

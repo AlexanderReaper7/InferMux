@@ -11,6 +11,15 @@ export function formatDrafted(drafted: number, accepted: number): string {
     : "-";
 }
 
+/**
+ * Format a draft token count per speculative decoding round as "x.xx".
+ * Only some servers report the round count; when it is missing or the
+ * counters are unknown (negative) the cell shows a dash.
+ */
+export function formatPerRound(tokens: number, rounds: number): string {
+  return rounds > 0 && tokens >= 0 ? (tokens / rounds).toFixed(2) : "-";
+}
+
 /** Totals and average speeds across a set of activity rows. */
 export interface ActivitySummary {
   durationMs: number;
@@ -19,6 +28,20 @@ export interface ActivitySummary {
   outputTokens: number;
   draftTokens: number;
   draftAccTokens: number;
+  /** Sum over rows that reported a round count; rows without add nothing. */
+  draftRounds: number;
+  /**
+   * Draft token sums restricted to the same rows counted in draftRounds, so
+   * per-round ratios keep numerator and denominator over the same rows.
+   */
+  draftTokensWithRounds: number;
+  draftAccTokensWithRounds: number;
+  /** Sum of reported prefill/decode ms; -1 when no row reported. */
+  promptMs: number;
+  decodeMs: number;
+  /** Sum of reported queue/restore ms; -1 when no row reported. */
+  queueMs: number;
+  cacheRestoreMs: number;
   /** Token-weighted average, or -1 when no row reported a usable speed. */
   promptPerSecond: number;
   /** Token-weighted average, or -1 when no row reported a usable speed. */
@@ -46,6 +69,13 @@ export function summarizeActivity(rows: ActivityLogEntry[]): ActivitySummary {
     outputTokens: 0,
     draftTokens: 0,
     draftAccTokens: 0,
+    draftRounds: 0,
+    draftTokensWithRounds: 0,
+    draftAccTokensWithRounds: 0,
+    promptMs: -1,
+    decodeMs: -1,
+    queueMs: -1,
+    cacheRestoreMs: -1,
     promptPerSecond: -1,
     tokensPerSecond: -1,
     startedAt: "",
@@ -75,15 +105,37 @@ export function summarizeActivity(rows: ActivityLogEntry[]): ActivitySummary {
     }
 
     summary.durationMs += row.duration_ms;
-    summary.cacheTokens += row.tokens.cache_tokens;
-    summary.inputTokens += row.tokens.input_tokens;
-    summary.outputTokens += row.tokens.output_tokens;
-    summary.draftTokens += row.tokens.draft_tokens;
-    summary.draftAccTokens += row.tokens.draft_acc_tokens;
+    // Unreported counters are -1; they must not reduce totals from other rows.
+    summary.cacheTokens += Math.max(0, row.tokens.cache_tokens);
+    summary.inputTokens += Math.max(0, row.tokens.input_tokens);
+    summary.outputTokens += Math.max(0, row.tokens.output_tokens);
+    summary.draftTokens += Math.max(0, row.tokens.draft_tokens);
+    summary.draftAccTokens += Math.max(0, row.tokens.draft_acc_tokens);
+    // Per-round ratios must use token totals from the same rows as the round
+    // count: rows that never reported rounds would add tokens to the numerator
+    // without ever adding a round to the denominator.
+    if (row.tokens.draft_rounds > 0) {
+      summary.draftRounds += row.tokens.draft_rounds;
+      summary.draftTokensWithRounds += row.tokens.draft_tokens;
+      summary.draftAccTokensWithRounds += row.tokens.draft_acc_tokens;
+    }
+    // A reported zero is a real answer: start the sum at 0 only when the
+    // row (or a previous one) reported, so an all-zero column stays 0.
+    if (row.tokens.prompt_ms >= 0) summary.promptMs = Math.max(0, summary.promptMs) + row.tokens.prompt_ms;
+    if (row.tokens.decode_ms >= 0) summary.decodeMs = Math.max(0, summary.decodeMs) + row.tokens.decode_ms;
+    if (row.tokens.queue_ms >= 0) summary.queueMs = Math.max(0, summary.queueMs) + row.tokens.queue_ms;
+    if (row.tokens.cache_restore_ms >= 0)
+      summary.cacheRestoreMs = Math.max(0, summary.cacheRestoreMs) + row.tokens.cache_restore_ms;
 
-    if (row.tokens.input_tokens > 0 && row.tokens.prompt_per_second > 0) {
-      promptTokens += row.tokens.input_tokens;
-      promptSeconds += row.tokens.input_tokens / row.tokens.prompt_per_second;
+    // prompt_per_second measures only the prompt tokens actually processed,
+    // so cached tokens are left out of the weighting. Rows recorded before
+    // input_tokens included the cache can have more cached than input
+    // tokens; those fall back to input_tokens rather than being dropped.
+    let processed = row.tokens.input_tokens - Math.max(row.tokens.cache_tokens, 0);
+    if (row.tokens.cache_tokens > row.tokens.input_tokens) processed = row.tokens.input_tokens;
+    if (processed > 0 && row.tokens.prompt_per_second > 0) {
+      promptTokens += processed;
+      promptSeconds += processed / row.tokens.prompt_per_second;
     }
     if (row.tokens.output_tokens > 0 && row.tokens.tokens_per_second > 0) {
       genTokens += row.tokens.output_tokens;
@@ -112,6 +164,8 @@ export function activityCellText(row: ActivityLogEntry, columnId: string): strin
       return row.model;
     case "src":
       return row.src || "-";
+    case "task":
+      return row.task || "-";
     case "req_path":
       return row.req_path || "-";
     case "resp_status_code":
@@ -126,6 +180,20 @@ export function activityCellText(row: ActivityLogEntry, columnId: string): strin
       return row.tokens.output_tokens.toLocaleString();
     case "drafted":
       return formatDrafted(row.tokens.draft_tokens, row.tokens.draft_acc_tokens);
+    case "draft_acc_per_round":
+      return formatPerRound(row.tokens.draft_acc_tokens, row.tokens.draft_rounds);
+    case "draft_per_round":
+      return formatPerRound(row.tokens.draft_tokens, row.tokens.draft_rounds);
+    case "prompt_ms":
+      return row.tokens.prompt_ms < 0 ? "-" : formatDuration(row.tokens.prompt_ms);
+    case "decode_ms":
+      return row.tokens.decode_ms < 0 ? "-" : formatDuration(row.tokens.decode_ms);
+    case "queue_ms":
+      return row.tokens.queue_ms < 0 ? "-" : formatDuration(row.tokens.queue_ms, { subSecondMs: true });
+    case "cache_restore_ms":
+      return row.tokens.cache_restore_ms < 0
+        ? "-"
+        : formatDuration(row.tokens.cache_restore_ms, { subSecondMs: true });
     case "prompt_speed":
       return formatSpeed(row.tokens.prompt_per_second);
     case "gen_speed":
@@ -154,6 +222,19 @@ export function summaryMarkdown(summary: ActivitySummary): string {
           summary.draftAccTokens
         }/${summary.draftTokens}`
       : "-";
+  const accPerRound =
+    summary.draftRounds > 0
+      ? (summary.draftAccTokensWithRounds / summary.draftRounds).toFixed(2)
+      : "-";
+  const draftedPerRound =
+    summary.draftRounds > 0
+      ? (summary.draftTokensWithRounds / summary.draftRounds).toFixed(2)
+      : "-";
+  const prefillTotal = summary.promptMs >= 0 ? formatDuration(summary.promptMs) : "-";
+  const decodeTotal = summary.decodeMs >= 0 ? formatDuration(summary.decodeMs) : "-";
+  const queueTotal = summary.queueMs >= 0 ? formatDuration(summary.queueMs, { subSecondMs: true }) : "-";
+  const restoreTotal =
+    summary.cacheRestoreMs >= 0 ? formatDuration(summary.cacheRestoreMs, { subSecondMs: true }) : "-";
 
   const range =
     summary.startedAt !== "" && summary.endedAt !== ""
@@ -173,6 +254,12 @@ export function summaryMarkdown(summary: ActivitySummary): string {
       `${summary.outputTokens.toLocaleString()} (${formatSpeed(summary.tokensPerSecond)})`,
     ],
     ["Drafted", drafted],
+    ["Accepted/Round", accPerRound],
+    ["Drafted/Round", draftedPerRound],
+    ["Prefill time", prefillTotal],
+    ["Decode time", decodeTotal],
+    ["Queue", queueTotal],
+    ["KV restore", restoreTotal],
   ];
 
   return [

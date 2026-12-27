@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -11,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mostlygeek/llama-swap/internal/cache"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/store"
@@ -375,21 +375,47 @@ func TestServer_APIMetricsActivity_Empty(t *testing.T) {
 	}
 }
 
+func TestServer_ActivityGraphShortWindows(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	for _, window := range []struct {
+		name            string
+		length, seconds int64
+	}{{"1h", 3600, 300}, {"12h", 43200, 1800}} {
+		for _, endpoint := range []string{"overview", "diagnostics"} {
+			t.Run(endpoint+"/"+window.name, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/"+endpoint+"?window="+window.name, nil))
+				if w.Code != http.StatusOK {
+					t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+				}
+				var got store.ActivityOverview
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.End-got.Start != window.length || got.BucketSeconds != window.seconds {
+					t.Fatalf("window length = %d, bucket seconds = %d", got.End-got.Start, got.BucketSeconds)
+				}
+			})
+		}
+	}
+}
+
 func TestServer_APIMetricsActivity(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	s.metrics.enableCaptures = true
-	s.metrics.captureCache = cache.New(1024 * 1024)
+	s.metrics.maxCaptureBytes = 1024 * 1024
 
 	storedM1, ok := s.metrics.queueMetrics(ActivityLogEntry{
 		Timestamp: time.Unix(1, 0),
 		Model:     "m1",
 		ReqPath:   "/v1/chat/completions",
 		Tokens:    TokenMetrics{InputTokens: 1, OutputTokens: 2},
+		CaptureID: s.metrics.newCaptureID(time.Unix(1, 0)),
 	})
 	if !ok {
 		t.Fatal("queueMetrics m1 failed")
 	}
-	if ok := s.metrics.addCapture(ReqRespCapture{ID: storedM1.ID, ReqPath: "/v1/chat/completions"}); !ok {
+	if ok := s.metrics.addCapture(storedM1.CaptureID, ReqRespCapture{ID: storedM1.ID, ReqPath: "/v1/chat/completions"}); !ok {
 		t.Fatal("addCapture failed")
 	}
 	if _, ok := s.metrics.queueMetrics(ActivityLogEntry{
@@ -413,7 +439,7 @@ func TestServer_APIMetricsActivity(t *testing.T) {
 	if page.Total != 1 || len(page.Data) != 1 {
 		t.Fatalf("page = %+v", page)
 	}
-	if page.Data[0].ID != storedM1.ID || !page.Data[0].HasCapture {
+	if page.Data[0].ID != storedM1.ID || page.Data[0].CaptureID != storedM1.CaptureID || !page.Data[0].HasCapture {
 		t.Fatalf("entry = %+v", page.Data[0])
 	}
 }
@@ -602,6 +628,7 @@ func TestServer_APIPerformance_Unavailable(t *testing.T) {
 func TestServer_APIEvents_InitialPayload(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	s.cfg.UI.Activity.SessionID = []string{"X-Trace-ID"}
+	s.cfg.HelpAgent.Disable = true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(ctx)
@@ -622,7 +649,7 @@ func TestServer_APIEvents_InitialPayload(t *testing.T) {
 	}
 
 	body := w.Body.String()
-	for _, want := range []string{`"type":"modelStatus"`, `"type":"inflight"`, `"type":"uiConfig"`, `"type":"profileChanged"`, `X-Trace-ID`} {
+	for _, want := range []string{`"type":"modelStatus"`, `"type":"inflight"`, `"type":"uiConfig"`, `"type":"profileChanged"`, `"type":"pauseChanged"`, `X-Trace-ID`, `\"helpagent\":{\"disable\":true}`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("initial SSE payload missing %s; body=%q", want, body)
 		}
@@ -692,7 +719,24 @@ func TestServer_APILogEvents_SelectedStreams(t *testing.T) {
 
 func TestServer_APILogEvents_NoHistory(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+
+	// Monitor.Write only queues the message; a separate goroutine publishes it
+	// to subscribers. Wait for that publish so a slow runner cannot deliver
+	// UPSTREAMHIST after the handler has subscribed and make it look live.
+	published := make(chan struct{})
+	var once sync.Once
+	stop := s.logs.UpstreamLogs.OnLogData(func(data []byte) {
+		if bytes.Contains(data, []byte("UPSTREAMHIST")) {
+			once.Do(func() { close(published) })
+		}
+	})
+	defer stop()
 	s.logs.UpstreamLogs.Info("UPSTREAMHIST")
+	select {
+	case <-published:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UPSTREAMHIST was never published to subscribers")
+	}
 
 	w := serveLogEvents(t, s, "/api/events/logs?stream=upstream&no-history", func() {
 		s.logs.UpstreamLogs.Info("UPSTREAMLIVE")

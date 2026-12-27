@@ -2,11 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/tailcat"
 )
@@ -37,6 +39,7 @@ tailcat:
 	cfg.SetTailcatEnabled(true)
 	s := newTestServer(newStubRouter([]string{"real", "hidden"}, "ok"), newStubRouter(nil, ""))
 	s.cfg = cfg
+	s.authHooks = mustAuthHooks(cfg)
 	s.routes()
 	return s
 }
@@ -250,5 +253,90 @@ func TestServer_APITailcatStatus(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"enabled":false`) ||
 		!strings.Contains(w.Body.String(), `"models":[]`) {
 		t.Fatalf("disabled status response = %d %q, want models: []", w.Code, w.Body.String())
+	}
+}
+
+func TestServer_TailcatBodyTooLarge(t *testing.T) {
+	s := newTailcatPolicyServer(t, "maxRequestBodyMB: 1\n")
+
+	t.Run("Content-Length over the limit", func(t *testing.T) {
+		r := tailcatRequest(http.MethodPost, "/v1/chat/completions", `{"model":"public"}`)
+		r.ContentLength = 1<<20 + 1
+		w := httptest.NewRecorder()
+		s.ServeTailcatHTTP(w, r)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("streamed JSON body over the limit", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", io.LimitReader(zeroReader{}, 1<<20+1))
+		r.ContentLength = -1
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeTailcatHTTP(w, r)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("bad body still looks like an unknown model", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("not json"))
+		r.Header.Set("Content-Type", "text/plain")
+		w := httptest.NewRecorder()
+		s.ServeTailcatHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404: %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestServer_TailcatAnonymousGrants(t *testing.T) {
+	s := newTailcatPolicyServer(t, `
+auth:
+  - use: apiKeys
+    settings: {keys: [secret]}
+  - use: anonymous
+grants:
+  - use: tailcatNode
+    settings: {nodes: ["*"]}
+    grants: [inference, {model: real}]
+`)
+	grantHooks, err := auth.NewGrantHooks(s.cfg.Grants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.grantHooks = grantHooks
+	s.routes()
+	node := "nodekey:" + strings.Repeat("ab", 32)
+	chat := func(key string) *http.Request {
+		r := tailcatRequest(http.MethodPost, "/v1/chat/completions", `{"model":"public"}`)
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		return r
+	}
+	viaTailcat := func(r *http.Request) *http.Request {
+		return r.WithContext(tailcat.ContextWithNodeKey(r.Context(), node))
+	}
+	tests := []struct {
+		name  string
+		serve func(http.ResponseWriter, *http.Request)
+		req   *http.Request
+		want  int
+	}{
+		{"anonymous over Tailcat", s.ServeTailcatHTTP, viaTailcat(chat("")), http.StatusOK},
+		{"anonymous off Tailcat", s.ServeHTTP, chat(""), http.StatusForbidden},
+		{"wrong key is not anonymous", s.ServeTailcatHTTP, viaTailcat(chat("nope")), http.StatusUnauthorized},
+		{"key over Tailcat", s.ServeTailcatHTTP, viaTailcat(chat("secret")), http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tt.serve(w, tt.req)
+			if w.Code != tt.want {
+				t.Fatalf("status = %d, want %d, body=%q", w.Code, tt.want, w.Body.String())
+			}
+		})
 	}
 }

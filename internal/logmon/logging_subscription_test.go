@@ -11,7 +11,7 @@ import (
 func TestLogMonitor_SubscriptionExcludesQueuedHistory(t *testing.T) {
 	// Hold the broadcaster until after subscription. Scheduling cannot hide
 	// the race by publishing history before the subscriber is registered.
-	m := &Monitor{eventbus: event.NewDispatcherConfig(8), stdout: io.Discard, broadcastCh: make(chan DataEvent, 8), level: LevelInfo}
+	m := &Monitor{eventbus: event.NewDispatcherConfig(8), stdout: io.Discard, broadcastCh: make(chan DataEvent, 8), broadcastDone: make(chan struct{}), level: LevelInfo}
 	m.Write([]byte("history"))
 	received := make(chan string, 8)
 	cancel := m.OnLogData(func(data []byte) { received <- string(data) })

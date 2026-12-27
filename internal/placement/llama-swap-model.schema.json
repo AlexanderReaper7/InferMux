@@ -102,6 +102,11 @@
           "description": "Disable automatic capability discovery for this model. By default llama-swap asks the upstream server what it supports when the model becomes ready and fills in any capability left unset here.",
           "type": "boolean"
         },
+        "embeddings": {
+          "default": false,
+          "description": "Whether the model serves the /v1/embeddings endpoint. Not auto-discovered; set it for embedding models so clients can tell them from chat models.",
+          "type": "boolean"
+        },
         "in": {
           "default": [],
           "description": "List of input modalities understood by the model.",
@@ -126,11 +131,50 @@
               "text",
               "audio",
               "image",
-              "video"
+              "video",
+              "decisions"
             ],
             "type": "string"
           },
           "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "reasoning": {
+          "default": false,
+          "description": "Whether the model accepts a reasoning effort selector. Auto-discovered from upstreams that report it. Also accepts an object shaped like the metadata block ({supported, efforts}).",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "efforts": {
+                  "items": {
+                    "minLength": 1,
+                    "pattern": "^\\S(?:.*\\S)?$",
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "supported": {
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "reasoning_efforts": {
+          "default": [],
+          "description": "Ordered list of reasoning effort levels the model accepts, e.g. [low, medium, high]. Auto-discovered from upstreams that report their levels.",
+          "items": {
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "type": "string"
+          },
           "type": "array",
           "uniqueItems": true
         },
@@ -143,13 +187,41 @@
           "default": false,
           "description": "Whether the model supports function calling.",
           "type": "boolean"
+        },
+        "voices": {
+          "default": [],
+          "description": "Override for GET /v1/audio/voices?model={id}. When set, this list is returned instead of asking the upstream server and the model is not started to answer. When empty, the request goes to the upstream server.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         }
+      },
+      "type": "object"
+    },
+    "capacities": {
+      "additionalProperties": {
+        "maximum": 9223372036854776000,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "default": {},
+      "description": "Resource requirements for the capacity router, in each pool's units. Keys must name declared pools. Omitted pools consume zero; an omitted or empty dictionary declares no usage.",
+      "examples": [
+        {
+          "gpu0": 12,
+          "ram": 128
+        }
+      ],
+      "propertyNames": {
+        "pattern": "\\S"
       },
       "type": "object"
     },
     "checkEndpoint": {
       "default": "/health",
-      "description": "URL path to check if the server is ready. Use 'none' to skip health checking.",
+      "description": "URL path to check if the server is ready. Use 'none' to skip health checking. A non-200 response with a JSON body like {\"progress\": 0.42, \"message\": \"...\"} reports loading progress.",
       "pattern": "^/.*$|^none$",
       "type": "string"
     },
@@ -188,6 +260,16 @@
       "maxLength": 1024,
       "type": "string"
     },
+    "disableKeepAlives": {
+      "default": false,
+      "description": "Open a new upstream connection for every request instead of reusing idle ones. Works around upstreams that close a connection they advertised as keep-alive, such as llama-server after a streamed response (#1205). When true, timeouts.idleConn has no effect.",
+      "type": "boolean"
+    },
+    "disablePassthroughAuth": {
+      "default": false,
+      "description": "Strip the client's Authorization and x-api-key headers before proxying to this model's upstream. By default they are forwarded.",
+      "type": "boolean"
+    },
     "env": {
       "default": [],
       "description": "Array of environment variables to inject into cmd's environment. Each value is a string in ENV_NAME=value format.",
@@ -196,6 +278,13 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "evict_cost": {
+      "default": 0,
+      "description": "Manual cost of evicting this model in the capacity router. Higher costs favor retention. Minimize summed cost, then eviction count, then sorted model IDs; a bounded search may return a feasible nonoptimal plan.",
+      "maximum": 9223372036854776000,
+      "minimum": 0,
+      "type": "integer"
     },
     "filters": {
       "additionalProperties": false,

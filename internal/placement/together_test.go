@@ -13,7 +13,7 @@ import (
 // evicts is what llama-swap's own matrix solver stops to start target while
 // running are loaded, sorted.
 func evicts(ls config.Config, target string, running ...string) []string {
-	d := ls.Routing.Router.Settings.Matrix.Program().Solve(target, running, ls.Routing.Router.Settings.Matrix.ResolvedEvictCosts())
+	d := ls.Routing.Router.Settings.Matrix.Program().Solve(target, running, ls.Routing.Router.Settings.Matrix.ResolvedEvictCosts(), nil)
 	return slices.Sorted(slices.Values(d.Evict))
 }
 
@@ -83,7 +83,7 @@ balance:
 			t.Errorf("%s beside %v stopped %v, want %v", c.target, c.running, got, c.want)
 		}
 	}
-	d := ls.Routing.Router.Settings.Matrix.Program().Solve("reranker", []string{"agent"}, nil)
+	d := ls.Routing.Router.Settings.Matrix.Program().Solve("reranker", []string{"agent"}, nil, nil)
 	if d.SetName != "deep-search" {
 		t.Errorf("the set llama-swap logs is %q", d.SetName)
 	}

@@ -2,7 +2,6 @@ package server
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -31,7 +30,7 @@ func NewLoggers(logToStdout string) (*logmon.Group, error) {
 // redirected to the UI.
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Accept"), "text/html") {
-		http.Redirect(w, r, "/ui/", http.StatusFound)
+		redirectRelative(w, "ui/", http.StatusFound)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain")
@@ -83,16 +82,13 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, skipHistory := r.URL.Query()["no-history"]
-	if !skipHistory {
-		if history := logger.GetHistory(); len(history) != 0 {
-			w.Write(history)
-			flusher.Flush()
-		}
+	var history []byte
+	if _, skipHistory := r.URL.Query()["no-history"]; !skipHistory {
+		history = logger.GetHistory()
 	}
 
 	sendChan := make(chan []byte, 10)
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := uiSessionStreamContext(r)
 	defer cancel()
 	cancelSub := logger.OnLogData(func(data []byte) {
 		select {
@@ -103,9 +99,16 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	})
 	defer cancelSub()
 
+	// Send the history and the headers only once subscribed, history or
+	// not, so a client that sees the stream open gets every line after.
+	if len(history) != 0 {
+		w.Write(history)
+	}
+	flusher.Flush()
+
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-s.shutdownCtx.Done():
 			return
@@ -132,6 +135,12 @@ type statusRecorder struct {
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
+	// 1xx interim responses (100 Continue when the client sent Expect:
+	// 100-continue) precede the real status. Forward them without recording.
+	if swaputil.IsInformationalStatus(code) {
+		sr.ResponseWriter.WriteHeader(code)
+		return
+	}
 	// net/http commits the first status and ignores every later one, so the
 	// access log has to do the same. Handlers do call WriteHeader after a
 	// response has started — a shutdown or dispatch error arriving once the

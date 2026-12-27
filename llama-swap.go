@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,12 +18,15 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/docs"
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/mcptools/sourcecode"
 	"github.com/mostlygeek/llama-swap/internal/perf"
+	"github.com/mostlygeek/llama-swap/internal/perf/monitor"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/server"
 	"github.com/mostlygeek/llama-swap/internal/store/sqlite"
@@ -40,12 +42,6 @@ var (
 )
 
 const shutdownTimeout = 30 * time.Second
-
-// docsConfigSchema stays at the repository root because it is the public
-// schema URL and is also used by deployment tooling.
-//
-//go:embed config-schema.json
-var docsConfigSchema []byte
 
 // logTimeFormats maps the cfg.LogTimeFormat value to a Go time layout. An
 // unset or unrecognised value yields "" — no timestamp prefix.
@@ -67,11 +63,25 @@ var logTimeFormats = map[string]string{
 	"stampnano":   time.StampNano,
 }
 
-func configStorePath(cfg config.Config) string {
+// storePaths are the database files a store is opened with. An empty path
+// is an in-memory database. A reload reopens the store only when they change.
+type storePaths struct {
+	activity string
+	captures string
+}
+
+func configStorePaths(cfg config.Config) storePaths {
 	if cfg.Store == nil {
-		return ""
+		return storePaths{}
 	}
-	return strings.TrimSpace(cfg.Store.Path)
+	return storePaths{
+		activity: strings.TrimSpace(cfg.Store.Path),
+		captures: cfg.Store.CapturesPath(),
+	}
+}
+
+func openStore(paths storePaths) (*sqlite.Store, error) {
+	return sqlite.New(paths.activity, paths.captures)
 }
 
 func configureTailcatListener(cfg *config.Config, keyPath string) error {
@@ -100,14 +110,52 @@ func loadTailcatListenerKey(keyPath string, enabled bool) (*tailcat.PrivateKey, 
 	return privateKey, nil
 }
 
+func serveUnixHTTP(srv *http.Server, path, certFile, keyFile string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("expected an absolute Unix socket path, got %q", path)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	defer listener.Close() // ServeTLS can fail before it takes ownership of the listener.
+	if err := os.Chmod(path, 0600); err != nil {
+		return err
+	}
+	if certFile != "" || keyFile != "" {
+		return srv.ServeTLS(listener, certFile, keyFile)
+	}
+	return srv.Serve(listener)
+}
+
+// listenURL formats a listen address as a URL for the startup log. An empty
+// host (the ":8080" default listens on every interface) would print
+// "http://:8080", which is not a valid URL, so it is shown as localhost.
+func listenURL(scheme, addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return scheme + "://" + addr
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
 // runValidate loads the configuration from the given sources and prints a
 // short human-readable result to out. It returns 0 when the config loads
-// without error and 1 otherwise. It does not start the server, detect
+// without error and 1 otherwise. It also builds the auth hooks, as startup
+// does, since a hook such as authFile reads its own file and stops startup
+// when that file is missing or invalid. It does not start the server, detect
 // hardware, or open a listener.
 func runValidate(configPath, configDir string, out io.Writer) int {
 	cfg, err := config.LoadConfigSources(configPath, configDir)
 	if err != nil {
 		fmt.Fprintf(out, "config validation failed: %v\n", err)
+		return 1
+	}
+	if _, err := auth.NewHooks(cfg.EffectiveAuth(), nil); err != nil {
+		fmt.Fprintf(out, "config validation failed: building auth hooks: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(out, "config is valid: %d model(s), %d peer(s)\n", len(cfg.Models), len(cfg.Peers))
@@ -117,7 +165,7 @@ func runValidate(configPath, configDir string, out io.Writer) int {
 func main() {
 	flagConfig := flag.String("config", "", "path to config file")
 	flagConfigDir := flag.String("config-dir", "", "directory of *.yml/*.yaml config files (additive to -config)")
-	flagListen := flag.String("listen", "", "listen address (default :8080 or :8443 for TLS)")
+	flagListen := flag.String("listen", "", "TCP address or unix:///absolute/path (default :8080 or :8443 for TLS)")
 	flagCertFile := flag.String("tls-cert-file", "", "TLS certificate file")
 	flagKeyFile := flag.String("tls-key-file", "", "TLS key file")
 	flagListenTailcat := flag.String("listen-tailcat", "", "path to Tailcat server PrivateKey JSON file")
@@ -224,45 +272,53 @@ func main() {
 		proxyLog.Warnf("failed to set up process tree cleanup: %v", err)
 	}
 
-	// perfMon outlives config reloads; its config is updated in place.
-	var perfMon *perf.Monitor
-	if !cfg.Performance.Disabled {
-		perfMon, err = perf.New(cfg.Performance, proxyLog)
-		if err != nil {
-			slog.Error("failed to create performance monitor", "error", err)
-			os.Exit(1)
-		}
-		perfMon.Start()
-	} else {
+	// perfMon outlives config reloads; its config is updated in place, so a
+	// reload can also turn monitoring on or off.
+	perfMon, err := perf.NewController(cfg.Performance, monitor.New, proxyLog)
+	if err != nil {
+		slog.Error("failed to create performance monitor", "error", err)
+		os.Exit(1)
+	}
+	if cfg.Performance.Disabled {
 		proxyLog.Info("performance monitoring is disabled")
 	}
+	perfMon.Start()
+	defer perf.WatchProcesses(perfMon)()
 
 	buildInfo := server.BuildInfo{Version: version, Commit: commit, Date: date}
 
 	// Indexed once and shared by every Server instance, including the ones a
 	// hot config reload creates: the documentation is immutable and does not
 	// depend on cfg.
-	referenceDocs := docagent.NewWithSchema(docs.Files, docsConfigSchema)
+	referenceDocs := docagent.NewWithSchema(docs.Files, docs.ConfigSchema)
 
-	initialStorePath := configStorePath(cfg)
-	initialStore, err := sqlite.New(initialStorePath)
+	// Shared the same way. The source behind the code__* MCP tools is
+	// embedded only in builds with the embed_src tag.
+	sourceCode := sourcecode.NewProvider(sourcecode.Options{
+		Source: sourcecode.Embedded,
+		Ref:    sourcecode.RefForVersion(version),
+	})
+
+	initialStorePaths := configStorePaths(cfg)
+	initialStore, err := openStore(initialStorePaths)
 	if err != nil {
 		slog.Error("failed to create store", "error", err)
 		os.Exit(1)
 	}
 
-	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs)
+	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode)
 	if err != nil {
 		slog.Error("failed to create server", "error", err)
 		initialStore.Close()
 		os.Exit(1)
 	}
+	initialSrv.StartPreload()
 
 	// activeSrv is swapped atomically during hot reload.
 	var activeMu sync.RWMutex
 	activeSrv := initialSrv
 	activeStore := initialStore
-	activeStorePath := initialStorePath
+	activeStorePaths := initialStorePaths
 
 	tailcatHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		activeMu.RLock()
@@ -349,24 +405,24 @@ func main() {
 			return
 		}
 
-		newStorePath := configStorePath(newCfg)
+		newStorePaths := configStorePaths(newCfg)
 		activeMu.RLock()
 		currentStore := activeStore
-		currentStorePath := activeStorePath
+		currentStorePaths := activeStorePaths
 		currentTailcat := activeTailcat
 		activeMu.RUnlock()
 
 		newStore := currentStore
-		storeChanged := newStorePath != currentStorePath
+		storeChanged := newStorePaths != currentStorePaths
 		if storeChanged {
-			newStore, err = sqlite.New(newStorePath)
+			newStore, err = openStore(newStorePaths)
 			if err != nil {
 				proxyLog.Warnf("failed to create new store during reload: %v", err)
 				return
 			}
 		}
 
-		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs)
+		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode)
 		if err != nil {
 			proxyLog.Warnf("failed to build new server during reload: %v", err)
 			if storeChanged {
@@ -388,13 +444,11 @@ func main() {
 		oldStore := activeStore
 		activeSrv = newSrv
 		activeStore = newStore
-		activeStorePath = newStorePath
+		activeStorePaths = newStorePaths
 		activeMu.Unlock()
 
 		applyLogSettings(newCfg)
-		if perfMon != nil {
-			perfMon.UpdateConfig(newCfg.Performance)
-		}
+		perfMon.UpdateConfig(newCfg.Performance)
 
 		if err := old.Shutdown(shutdownTimeout); err != nil {
 			proxyLog.Warnf("error shutting down old server during reload: %v", err)
@@ -404,6 +458,7 @@ func main() {
 				proxyLog.Warnf("error closing old store during reload: %v", err)
 			}
 		}
+		newSrv.StartPreload()
 
 		// Notify UI after a short delay so it can refresh model state.
 		time.AfterFunc(3*time.Second, func() {
@@ -453,13 +508,18 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
+	socketPath, useUnix := strings.CutPrefix(listenAddr, "unix://")
 	go func() {
 		var startErr error
-		if useTLS {
-			proxyLog.Infof("llama-swap listening with TLS on https://%s", listenAddr)
+		switch {
+		case useUnix:
+			proxyLog.Infof("llama-swap listening on Unix socket %s (TLS=%t)", socketPath, useTLS)
+			startErr = serveUnixHTTP(httpServer, socketPath, *flagCertFile, *flagKeyFile)
+		case useTLS:
+			proxyLog.Infof("llama-swap listening with TLS on %s", listenURL("https", listenAddr))
 			startErr = httpServer.ListenAndServeTLS(*flagCertFile, *flagKeyFile)
-		} else {
-			proxyLog.Infof("llama-swap listening on http://%s", listenAddr)
+		default:
+			proxyLog.Infof("llama-swap listening on %s", listenURL("http", listenAddr))
 			startErr = httpServer.ListenAndServe()
 		}
 		if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
@@ -468,7 +528,7 @@ func main() {
 		}
 	}()
 
-	if !swaputil.IsLoopbackAddr(listenAddr) {
+	if !useUnix && !swaputil.IsLoopbackAddr(listenAddr) {
 		_, port, _ := net.SplitHostPort(listenAddr)
 		proxyLog.Infof("llama-swap is reachable by all hosts on the network, use -listen localhost:%s to restrict to loopback only", port)
 	}
@@ -535,9 +595,7 @@ func main() {
 					proxyLog.Warnf("router shutdown error: %v", err)
 				}
 
-				if perfMon != nil {
-					perfMon.Stop()
-				}
+				perfMon.Stop()
 				if err := st.Close(); err != nil {
 					proxyLog.Warnf("store shutdown error: %v", err)
 				}

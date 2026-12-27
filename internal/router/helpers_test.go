@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
 )
@@ -54,6 +55,9 @@ type fakeProcess struct {
 	opMu sync.Mutex
 
 	autoReady bool
+
+	// upstream is reported by Status, standing in for detection.
+	upstream hint.Upstream
 
 	// ensureErr, when non-nil, makes EnsureReady fail with it, driving the
 	// dispatch-error path without needing a real process to die.
@@ -143,7 +147,7 @@ func (f *fakeProcess) State() process.ProcessState {
 func (f *fakeProcess) Status() process.Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return process.Status{State: f.state, ReadySince: f.readySince}
+	return process.Status{State: f.state, ReadySince: f.readySince, Upstream: f.upstream}
 }
 
 func (f *fakeProcess) markReady() { f.setState(process.StateReady) }
@@ -352,4 +356,26 @@ func newStreamRequest(model string) *http.Request {
 
 func newRequestCtx(ctx context.Context, model string) *http.Request {
 	return newRequest(model).WithContext(ctx)
+}
+
+// testPeerRoute is where a name routes through a Peer router.
+type testPeerRoute struct {
+	member  *peerMember
+	modelID string
+}
+
+// peerRoutes returns every name the Peer router routes, keyed by name. Peer
+// routes are fully qualified names and unqualified peer model IDs.
+func peerRoutes(pr *Peer) map[string]*testPeerRoute {
+	routes := make(map[string]*testPeerRoute)
+	for peerID := range pr.cfg.Peers {
+		for _, modelID := range pr.cfg.PeerModelIDs(peerID) {
+			for _, name := range []string{config.PeerModelFQN(peerID, modelID), modelID} {
+				if member, id, ok := pr.route(name); ok {
+					routes[name] = &testPeerRoute{member: member, modelID: id}
+				}
+			}
+		}
+	}
+	return routes
 }

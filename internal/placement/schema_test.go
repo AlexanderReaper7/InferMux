@@ -19,7 +19,7 @@ var update = flag.Bool("update", false, "rewrite llama-swap-model.schema.json fr
 // The embedded model entry is upstream's, as of the last merge. A merge that
 // changes it fails here until -update copies it again.
 func TestUpstreamModelSchema(t *testing.T) {
-	raw, err := os.ReadFile("../../config-schema.json")
+	raw, err := os.ReadFile("../../docs/config-schema.json")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -109,13 +110,15 @@ func ModelRoutes() (postJSON, postForm, get []string) {
 // ClearCaptures drops every request and reply body llama-swap has captured,
 // and returns how many bytes they held. The activity log's rows stay; their
 // has_capture reads false from then on (0031).
-func (s *Server) ClearCaptures() int {
-	if s.metrics == nil || s.metrics.captureCache == nil {
-		return 0
+func (s *Server) ClearCaptures() (int, error) {
+	if s.store == nil {
+		return 0, nil
 	}
-	n := s.metrics.captureCache.Size()
-	s.metrics.captureCache.Clear()
-	return n
+	captures := s.store.Captures()
+	before := captures.Size().Compressed
+	// Prune takes no zero, and no capture compresses to one byte.
+	err := captures.Prune(context.Background(), 1)
+	return int(before - captures.Size().Compressed), err
 }
 
 // RequestModel is the model r names, read as the model routes read it: from
@@ -124,9 +127,10 @@ func (s *Server) ClearCaptures() int {
 // serves. status is 0, or llama-swap's refusal of a body over the limit. A
 // body with anything else wrong names no model and is left for the route to
 // answer.
-func RequestModel(w http.ResponseWriter, r *http.Request) (model string, status int, message string) {
-	refusal := bodyTooLarge()
-	if bad := prepareModelBody(w, r); bad != nil && bad.status == refusal.status {
+func (s *Server) RequestModel(w http.ResponseWriter, r *http.Request) (model string, status int, message string) {
+	limit := s.cfg.MaxRequestBodyBytes()
+	refusal := bodyTooLarge(limit)
+	if bad := prepareModelBody(w, r, limit); bad != nil && bad.status == refusal.status {
 		return "", refusal.status, refusal.message
 	}
 	model, err := swaputil.ExtractModel(r)

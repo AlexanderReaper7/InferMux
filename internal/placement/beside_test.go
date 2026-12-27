@@ -66,7 +66,7 @@ balance:
 			t.Errorf("%s beside %v stopped %v, want %v", c.target, c.running, got, c.want)
 		}
 	}
-	d := ls.Routing.Router.Settings.Matrix.Program().Solve("chat", []string{"comfyui_auto"}, nil)
+	d := ls.Routing.Router.Settings.Matrix.Program().Solve("chat", []string{"comfyui_auto"}, nil, nil)
 	if d.SetName != "chat" {
 		t.Errorf("the set llama-swap logs is %q", d.SetName)
 	}

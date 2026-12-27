@@ -15,7 +15,7 @@ import (
 // newCacheStore returns an in-memory store with its cache repository.
 func newCacheStore(t *testing.T) (*Store, store.CacheRepository) {
 	t.Helper()
-	st, err := New("")
+	st, err := New("", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	return st, st.Cache()
@@ -86,7 +86,7 @@ func TestStore_CacheOverwrite(t *testing.T) {
 	assert.Equal(t, second.Unix(), got.Timestamp.Unix())
 
 	var rows int
-	require.NoError(t, st.db.QueryRow(`SELECT COUNT(*) FROM cache`).Scan(&rows))
+	require.NoError(t, st.db.write.QueryRow(`SELECT COUNT(*) FROM cache`).Scan(&rows))
 	assert.Equal(t, 1, rows, "overwrite must not create a second row")
 }
 
@@ -108,7 +108,7 @@ func TestStore_CacheExpiredEntryIsGone(t *testing.T) {
 
 	// The read deletes the row rather than leaving it for Prune.
 	var rows int
-	require.NoError(t, st.db.QueryRow(`SELECT COUNT(*) FROM cache`).Scan(&rows))
+	require.NoError(t, st.db.write.QueryRow(`SELECT COUNT(*) FROM cache`).Scan(&rows))
 	assert.Equal(t, 0, rows)
 }
 
@@ -233,7 +233,7 @@ func TestStore_CachePrune(t *testing.T) {
 	require.NoError(t, cache.Prune(ctx))
 
 	var keys []string
-	rows, err := st.db.Query(`SELECT key FROM cache ORDER BY key`)
+	rows, err := st.db.write.Query(`SELECT key FROM cache ORDER BY key`)
 	require.NoError(t, err)
 	defer rows.Close()
 	for rows.Next() {
@@ -249,14 +249,14 @@ func TestStore_CachePersistsAcrossReopen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "cache.db")
 
-	first, err := New(path)
+	first, err := New(path, "")
 	require.NoError(t, err)
 	require.NoError(t, first.Cache().Set(ctx, store.CacheEntry{
 		Key: "k", Data: []byte("persisted"), TTL: time.Hour,
 	}))
 	require.NoError(t, first.Close())
 
-	second, err := New(path)
+	second, err := New(path, "")
 	require.NoError(t, err)
 	defer second.Close()
 
@@ -270,7 +270,7 @@ func TestStore_CachePrunesExpiredRowsOnOpen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "cache.db")
 
-	first, err := New(path)
+	first, err := New(path, "")
 	require.NoError(t, err)
 	require.NoError(t, first.Cache().Set(ctx, store.CacheEntry{
 		Key:       "stale",
@@ -280,12 +280,12 @@ func TestStore_CachePrunesExpiredRowsOnOpen(t *testing.T) {
 	}))
 	require.NoError(t, first.Close())
 
-	second, err := New(path)
+	second, err := New(path, "")
 	require.NoError(t, err)
 	defer second.Close()
 
 	var rows int
-	require.NoError(t, second.db.QueryRow(`SELECT COUNT(*) FROM cache`).Scan(&rows))
+	require.NoError(t, second.db.write.QueryRow(`SELECT COUNT(*) FROM cache`).Scan(&rows))
 	assert.Equal(t, 0, rows, "opening the store should prune expired rows")
 }
 

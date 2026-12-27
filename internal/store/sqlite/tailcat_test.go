@@ -9,7 +9,7 @@ import (
 )
 
 func TestStore_ActivitySourcePrefixSortAndLegacyDefault(t *testing.T) {
-	st, err := New("")
+	st, err := New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,7 +20,7 @@ func TestStore_ActivitySourcePrefixSortAndLegacyDefault(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.db.ExecContext(ctx, `INSERT INTO activity (ts_created, model_id) VALUES (10, 'legacy')`); err != nil {
+	if _, err := st.db.write.ExecContext(ctx, `INSERT INTO activity (ts_created, model_id) VALUES (10, 'legacy')`); err != nil {
 		t.Fatal(err)
 	}
 

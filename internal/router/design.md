@@ -108,9 +108,10 @@ slow. The two are reconciled by doing the slow part on a separate goroutine.
 When the scheduler decides to start a swap, inside `OnRequest` it:
 
 1. records "a swap for X is in flight" in its own state, then
-2. calls `Effects.StartSwap(modelID, evict)`.
+2. calls `Effects.StartSwap(modelID, generation, evict)` and stores the returned
+   cancellation function.
 
-`StartSwap` does **not** load the model itself — it just launches a detached
+`StartSwap` does **not** load the model itself — it just launches a cancellable
 goroutine (`doSwap`) and returns straight away. `doSwap` is what does the slow
 work: stop the evicted processes, start the target, wait for it to become ready.
 Because `StartSwap` returned immediately, `OnRequest` returns too, and the run
@@ -122,6 +123,13 @@ finishes it posts a `SwapDone` onto `swapDoneCh`, which the run loop delivers as
 `OnSwapDone`. So a slow load never blocks the run loop; it brackets it with two
 quick events (`OnRequest` to start, `OnSwapDone` to finish) and everything in
 between is handled normally.
+
+Each swap has a unique generation, carried in its `SwapDone`. The scheduler
+ignores completions that do not match the active generation. Before unloading
+a target, it cancels and joins that target's swap so the old goroutine cannot
+restart the process after it has been stopped. Cancellation also releases a
+goroutine waiting to send its completion, without needing the run loop to
+receive it.
 
 ### `doSwap` never decides from a process state snapshot
 
@@ -182,8 +190,8 @@ the run-loop goroutine, so no internal locking is needed.
 
 ```go
 type Swapper interface {
-    EvictionFor(target string, running []string) []string
-    OnSwapStart(target string, running []string)
+    EvictionFor(target string, running []string, inFlight map[string]int) []string
+    OnSwapStart(target string, running []string, inFlight map[string]int)
 }
 ```
 
@@ -194,6 +202,10 @@ the scheduler hands it `running` already assembled (every non-stopped process,
 unioned with the targets of in-flight swaps already committed but not yet
 visible in process state). That keeps the swapper a pure function of its inputs,
 with no reference to processes.
+
+The scheduler also supplies read-only in-flight request counts for each model.
+Matrix and capacity use those counts to prefer evictions that preserve busy
+models.
 
 The reason it must not log is that it is a _speculative_ query — "what would we
 evict if we started this swap right now?" — called far more often than swaps
@@ -206,9 +218,8 @@ decisions that never happen — the log would stop meaning "a swap occurred".
 
 `OnSwapStart` is the one place a Swapper may log, because it is called exactly
 once, at the moment a swap is committed. One log line there equals one real swap,
-with the evict set that is genuinely being applied — which is why `matrixSwapper`
-re-solves and logs the full decision (set, DSL, cost) in `OnSwapStart` rather
-than in `EvictionFor`.
+with the evict set that is genuinely being applied. The matrix swapper logs
+the full decision (set, DSL, cost) it just computed.
 
 ### `Effects`
 
@@ -216,7 +227,7 @@ than in `EvictionFor`.
 type Effects interface {
     ModelState(modelID string) (process.ProcessState, bool)
     RunningModels() map[string]process.ProcessState
-    StartSwap(modelID string, evict []string)
+    StartSwap(modelID string, generation uint64, evict []string) func()
     GrantError(req HandlerReq, err error)
     GrantServe(req HandlerReq, modelID string) bool
     StopProcesses(timeout time.Duration, ids []string)
@@ -270,7 +281,7 @@ type HandlerResp struct {           // the decision handed back to the caller
     Err        error                // ...fail with this
 }
 
-type SwapDone        struct{ ModelID string; Err error } // swap goroutine finished
+type SwapDone        struct{ ModelID string; Generation uint64; Err error } // swap goroutine finished
 type ServeDoneEvent  struct{ ModelID string }            // tracked handler returned
 ```
 
@@ -304,10 +315,11 @@ Method by method, as implemented in `base.go`:
   build the `running` set it hands the `Swapper`, so the swapper never has to
   touch process state itself.
 
-- **`StartSwap(modelID, evict)`** — fire-and-forget. `baseRouter` launches the
+- **`StartSwap(modelID, generation, evict)`** — `baseRouter` launches the
   `doSwap` goroutine and returns immediately; the result comes back later as a
-  `SwapDone`. The scheduler records the swap as active _before_ calling this so
-  that requests arriving in the meantime can join it.
+  `SwapDone` with the same generation. The returned function cancels and joins
+  the goroutine. The scheduler records the swap as active _before_ calling this
+  so that requests arriving in the meantime can join it.
 
 - **`GrantError(req, err)`** — hand a caller an error response. Used for unknown
   models, failed swaps, unloads, and shutdown.
@@ -344,7 +356,7 @@ A `Swapper` is a pure decision function plus a logging hook — the easiest of t
    }
    ```
 
-2. **Implement `EvictionFor(target, running)`** as a _pure_ decision:
+2. **Implement `EvictionFor(target, running, inFlight)`** as a _pure_ decision:
    - `running` is the complete live set, already assembled for you: every
      non-stopped process unioned with the targets of in-flight swaps the
      scheduler has committed to. You don't filter process state or fold in
@@ -354,7 +366,7 @@ A `Swapper` is a pure decision function plus a logging hook — the easiest of t
    - Do **not** mutate state here.
    - Do **not** log here. It can be called multiple times per request. Since it is pure function have tests verify the expected behaviour.
 
-3. **Implement `OnSwapStart(target, running)`** — called once when a swap
+3. **Implement `OnSwapStart(target, running, inFlight)`** — called once when a swap
    actually begins, with the same `running` set `EvictionFor` saw. This is the
    right place to log: one call equals one real swap. `matrixSwapper` re-solves
    and logs the chosen set and cost here; `groupSwapper` logs nothing.
@@ -385,13 +397,13 @@ What each method must do:
 
 - **`OnRequest(req)`** — every request must resolve to exactly one of: granted, errored, joined (piggybacks an in-flight swap), queued, or swap-started. No request may be silently dropped.
 
-- **`OnSwapDone(ev)`** — deliver the result to every waiter that joined this swap (grant on success, error on `ev.Err`), drop the swap from active tracking, then re-examine anything queued — a finished swap may have unblocked it.
+- **`OnSwapDone(ev)`** — ignore a completion whose generation does not match the active swap. Otherwise, release its cancellation resources, deliver the result to every waiter that joined this swap (grant on success, error on `ev.Err`), drop the swap from active tracking, then re-examine anything queued — a finished swap may have unblocked it.
 
 - **`OnServeDone(ev)`** — decrement the model's in-flight count; when it hits zero, re-examine the queue. Do **not** clear in-flight counts by hand; the handlers post their own `ServeDoneEvent`s on return.
 
-- **`OnUnload(targets, timeout)`** — error out any waiters or queued requests for the unloaded models, call `Effects.StopProcesses` (synchronously — the admin caller relies on the process being dead afterwards), then re-examine the queue.
+- **`OnUnload(targets, timeout)`** — cancel and join swaps targeting the unloaded models, error out their waiters or queued requests, call `Effects.StopProcesses` (synchronously — the admin caller relies on the process being dead afterwards), then re-examine the queue.
 
-- **`OnShutdown(err)`** — error out every waiter you still hold (active swap waiters and queued requests). Don't touch processes; teardown is `baseRouter`'s job.
+- **`OnShutdown(err)`** — cancel and join active swaps, then error out every waiter you still hold (active swap waiters and queued requests). Don't touch processes; teardown is `baseRouter`'s job.
 
 Expose a constructor matching the `Factory` shape:
 

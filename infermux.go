@@ -317,7 +317,12 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	// llama-swap's captures. The stats and the activity log hold none.
 	w.Handle("POST /warden/live/wipe", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		requests := board.Wipe()
-		captured := active().ClearCaptures()
+		captured, err := active().ClearCaptures()
+		if err != nil {
+			log.Errorf("Captures not wiped: %v", err)
+			swaputil.SendResponse(rw, r, http.StatusInternalServerError, "captures not wiped: "+err.Error())
+			return
+		}
 		log.Infof("Content wiped: %d live request(s), %d bytes of captures", requests, captured)
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(map[string]int{"requests": requests, "capture_bytes": captured})
@@ -369,7 +374,7 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	}
 	failovers := failover.New(w.Wrap(board.Wrap(recorder.Wrap(admission.Wrap(served)))), cfg.Host, log)
 	failovers.Batch = w.IsBatch
-	served = front(w, failovers)
+	served = front(w, active, failovers)
 	jobStore.Serve = served
 	setFailover := func(routes warden.Failover) {
 		places := make(map[string][]failover.Place, len(routes))

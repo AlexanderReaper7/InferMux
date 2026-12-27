@@ -12,10 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/capcompat"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/hint"
+	"github.com/mostlygeek/llama-swap/internal/lock"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/mcptools"
 	"github.com/mostlygeek/llama-swap/internal/process"
@@ -23,6 +26,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/store/sqlite"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/stretchr/testify/assert"
 )
 
 // stubRouter is a minimal router.LocalRouter for Server dispatch tests.
@@ -33,10 +37,14 @@ type stubRouter struct {
 	shutdownCalls atomic.Int32
 	running       map[string]process.ProcessState
 	readySince    map[string]time.Time
+	loading       map[string]*process.LoadingProgress
 	unloadCalls   atomic.Int32
 	unloadModels  []string
 	unloadTimeout time.Duration
+	onUnload      func()
 	loggers       map[string]*logmon.Monitor
+	evictions     map[string]router.Eviction
+	evictionsErr  error
 }
 
 func newStubRouter(models []string, response string) *stubRouter {
@@ -47,7 +55,11 @@ func newStubRouter(models []string, response string) *stubRouter {
 	return &stubRouter{models: m, response: response}
 }
 
-func (s *stubRouter) Handles(model string) bool      { return s.models[model] }
+func (s *stubRouter) Handles(model string) bool                 { return s.models[model] }
+func (s *stubRouter) CatalogStatus() []router.PeerCatalogStatus { return nil }
+func (s *stubRouter) RefreshCatalog(context.Context, string) (bool, error) {
+	return false, nil
+}
 func (s *stubRouter) Shutdown(_ time.Duration) error { s.shutdownCalls.Add(1); return nil }
 func (s *stubRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.serveHTTP != nil {
@@ -62,15 +74,31 @@ func (s *stubRouter) RunningModels() map[string]process.ProcessState { return s.
 func (s *stubRouter) RunningStatus() map[string]process.Status {
 	out := make(map[string]process.Status, len(s.running))
 	for id, st := range s.running {
-		out[id] = process.Status{State: st, ReadySince: s.readySince[id]}
+		out[id] = process.Status{State: st, ReadySince: s.readySince[id], Loading: s.loading[id]}
 	}
 	return out
+}
+func (s *stubRouter) Evictions(_ context.Context, targets ...string) (map[string]router.Eviction, error) {
+	if s.evictionsErr != nil {
+		return nil, s.evictionsErr
+	}
+	out := make(map[string]router.Eviction, len(targets))
+	for _, target := range targets {
+		if e, ok := s.evictions[target]; ok {
+			out[target] = e
+		}
+	}
+	return out, nil
 }
 func (s *stubRouter) Unload(timeout time.Duration, models ...string) {
 	s.unloadCalls.Add(1)
 	s.unloadTimeout = timeout
 	s.unloadModels = append([]string(nil), models...)
+	if s.onUnload != nil {
+		s.onUnload()
+	}
 }
+func (s *stubRouter) SetStartGate(func(string) error) {}
 func (s *stubRouter) ProcessLogger(modelID string) (*logmon.Monitor, bool) {
 	if s.loggers != nil {
 		if lg, ok := s.loggers[modelID]; ok {
@@ -81,22 +109,34 @@ func (s *stubRouter) ProcessLogger(modelID string) (*logmon.Monitor, bool) {
 }
 
 // newTestServer wires a Server with stub routers and a built mux.
-func newTestServer(local router.LocalRouter, peer router.Router) *Server {
+func newTestServer(local router.LocalRouter, peer router.PeerRouter) *Server {
 	return newTestServerWithConfig(config.Config{}, local, peer)
 }
 
 // newTestServerWithConfig is newTestServer with a caller-supplied config, for
 // tests that exercise config-driven middleware wiring in routes().
-func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer router.Router) *Server {
+// mustAuthHooks builds cfg's auth chain the way New does, for tests that
+// assemble a Server by hand.
+func mustAuthHooks(cfg config.Config) []auth.Hook {
+	hooks, err := auth.NewHooks(cfg.EffectiveAuth(), nil)
+	if err != nil {
+		panic(err)
+	}
+	return hooks
+}
+
+func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer router.PeerRouter) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	logs := logmon.NewGroup(io.Discard, true, true, true)
 	proxylog := logs.ProxyLogs
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		panic(err)
 	}
 	s := &Server{
 		cfg:         cfg,
+		authHooks:   mustAuthHooks(cfg),
+		uiSessions:  newUISessions(cfg.UI.Session),
 		logs:        logs,
 		inflight:    newInflightTracker(),
 		metrics:     newMetricsMonitor(proxylog, 0, 0, st),
@@ -106,6 +146,7 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 		peer:        peer,
 		shutdownCtx: ctx,
 		shutdownFn:  cancel,
+		locks:       lock.New(st.KeyValue()),
 	}
 	s.routes()
 	return s
@@ -114,7 +155,7 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 // newTestServerWithReference is newTestServer plus an indexed documentation
 // library, for the /api/mcp tests. Handlers read s.reference at request time,
 // so no re-registration is needed.
-func newTestServerWithReference(local router.LocalRouter, peer router.Router, fsys fs.FS) *Server {
+func newTestServerWithReference(local router.LocalRouter, peer router.PeerRouter, fsys fs.FS) *Server {
 	s := newTestServer(local, peer)
 	s.reference = docagent.New(fsys)
 
@@ -135,7 +176,7 @@ var testClock = time.Date(2026, 3, 14, 15, 9, 26, 0, time.UTC)
 
 func newTestMetricsMonitor(t *testing.T, logger *logmon.Monitor, maxMetrics int, captureBufferMB int) *metricsMonitor {
 	t.Helper()
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatalf("sqlite.New: %v", err)
 	}
@@ -144,7 +185,11 @@ func newTestMetricsMonitor(t *testing.T, logger *logmon.Monitor, maxMetrics int,
 			t.Errorf("store.Close: %v", err)
 		}
 	})
-	return newMetricsMonitor(logger, maxMetrics, captureBufferMB, st)
+	mm := newMetricsMonitor(logger, maxMetrics, captureBufferMB, st)
+	// Cleanups run last-in first-out, so the pruner stops before the store
+	// closes.
+	t.Cleanup(func() { mm.Close() })
+	return mm
 }
 
 func metricsEntries(t *testing.T, mm *metricsMonitor) []ActivityLogEntry {
@@ -177,12 +222,12 @@ func TestServer_New_GroupConfig(t *testing.T) {
 	discard := logmon.NewGroup(io.Discard, true, true, true)
 	cfg := config.Config{HealthCheckTimeout: 15}
 	cfg.Routing.Router.Use = "group"
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatalf("sqlite.New: %v", err)
 	}
 	defer st.Close()
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil)
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("New (group): %v", err)
 	}
@@ -207,12 +252,12 @@ func TestServer_New_MatrixConfig(t *testing.T) {
 	cfg.Routing.Router.Settings.Matrix = &config.MatrixConfig{
 		Sets: config.OrderedSets{{Name: "single", DSL: "model"}},
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatalf("sqlite.New: %v", err)
 	}
 	defer st.Close()
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil)
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("New (matrix): %v", err)
 	}
@@ -464,26 +509,49 @@ func TestServer_Running(t *testing.T) {
 	}
 }
 
+// TestServer_Preload verifies preload success follows the model's process
+// state rather than the upstream's response to GET /.
 func TestServer_Preload(t *testing.T) {
-	local := newStubRouter([]string{"m1"}, "ok")
-	s := newTestServer(local, newStubRouter(nil, ""))
-	s.cfg = config.Config{Hooks: config.HooksConfig{
-		OnStartup: config.HookOnStartup{Preload: []string{"m1"}},
-	}}
+	tests := []struct {
+		name    string
+		status  int
+		state   process.ProcessState
+		success bool
+	}{
+		{"ready, upstream has no route for /", http.StatusNotFound, process.StateReady, true},
+		{"ready, upstream serves /", http.StatusOK, process.StateReady, true},
+		{"failed to start", http.StatusBadGateway, "", false},
+		{"not ready", http.StatusOK, process.StateStarting, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local := newStubRouter([]string{"m1"}, "")
+			local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+				if tt.state != "" {
+					local.running = map[string]process.ProcessState{"m1": tt.state}
+				}
+				w.WriteHeader(tt.status)
+			}
+			s := newTestServer(local, newStubRouter(nil, ""))
+			s.cfg = config.Config{Hooks: config.HooksConfig{
+				OnStartup: config.HookOnStartup{Preload: []string{"m1"}},
+			}}
 
-	got := make(chan swaputil.ModelPreloadedEvent, 1)
-	cancel := event.On(func(e swaputil.ModelPreloadedEvent) { got <- e })
-	defer cancel()
+			got := make(chan swaputil.ModelPreloadedEvent, 1)
+			cancel := event.On(func(e swaputil.ModelPreloadedEvent) { got <- e })
+			defer cancel()
 
-	s.startPreload()
+			s.StartPreload()
 
-	select {
-	case e := <-got:
-		if e.ModelName != "m1" || !e.Success {
-			t.Errorf("event=%+v want {ModelName:m1 Success:true}", e)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("preload event not received")
+			select {
+			case e := <-got:
+				if e.ModelName != "m1" || e.Success != tt.success {
+					t.Errorf("event=%+v want {ModelName:m1 Success:%v}", e, tt.success)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("preload event not received")
+			}
+		})
 	}
 }
 
@@ -495,12 +563,12 @@ func TestServer_New_OnStartupProfile(t *testing.T) {
 		"coding": {Pins: map[string]string{"llm-code": "model"}},
 	}
 	cfg.Hooks.OnStartup.Profile = "coding"
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatalf("sqlite.New: %v", err)
 	}
 	defer st.Close()
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil)
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("New (startup profile): %v", err)
 	}
@@ -566,5 +634,78 @@ func TestServer_LogStream_UnknownID_Returns400(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("status=%d want 400", w.Code)
+	}
+}
+
+func TestProxy_ConfiguredVoicesOverrideUpstream(t *testing.T) {
+	cfg := config.Config{Models: map[string]config.ModelConfig{
+		"tts":      {Capabilities: config.ModelCapConfig{Voices: []string{"voicea", "voiceb", "voicec"}}},
+		"tts-none": {},
+	}}
+	local := newStubRouter([]string{"tts", "tts-none"}, "upstream")
+	s := newTestServerWithConfig(cfg, local, newStubRouter(nil, ""))
+
+	t.Run("configured voices are returned", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/audio/voices?model=tts", nil))
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q", ct)
+		}
+		var got struct {
+			Voices []string `json:"voices"`
+			Model  string   `json:"model"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got.Voices, ",") != "voicea,voiceb,voicec" || got.Model != "tts" {
+			t.Errorf("unexpected body: %s", w.Body.String())
+		}
+	})
+
+	t.Run("model without voices goes to upstream", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/audio/voices?model=tts-none", nil))
+
+		if w.Body.String() != "upstream" {
+			t.Errorf("body = %q, want upstream", w.Body.String())
+		}
+	})
+}
+
+func TestServer_MeteredTask(t *testing.T) {
+	tests := []struct {
+		path    string
+		want    hint.Task
+		metered bool
+	}{
+		{"/v1/chat/completions", hint.TaskChat, true},
+		{"/v1/completions", hint.TaskChat, true},
+		{"/v1/messages", hint.TaskChat, true},
+		{"/infill", hint.TaskChat, true},
+		{"/v/chat/completions", hint.TaskChat, true},
+		{"/v1/embeddings", hint.TaskEmbedding, true},
+		{"/v1/rerank", hint.TaskRerank, true},
+		{"/v1/messages/count_tokens", hint.TaskTokenCount, true},
+		{"/v1/images/generations", hint.TaskImageGeneration, true},
+		{"/sdapi/v1/img2img", hint.TaskImageEdit, true},
+		{"/v1/audio/speech", hint.TaskSpeech, true},
+		{"/v1/audio/transcriptions", hint.TaskTranscription, true},
+		{"/v1/systemone", hint.TaskDecision, true},
+		{"/audioapi/v1/tasks/run", hint.TaskAudio, true},
+		{"/v1/realtime", hint.TaskRealtime, true},
+		// listing endpoints are not inference
+		{"/v1/audio/voices", "", false},
+		{"/v1/models", "", false},
+		{"/props", "", false},
+	}
+	for _, tt := range tests {
+		task, metered := meteredTask(tt.path)
+		assert.Equal(t, tt.metered, metered, "metered %s", tt.path)
+		assert.Equal(t, tt.want, task, "task %s", tt.path)
 	}
 }

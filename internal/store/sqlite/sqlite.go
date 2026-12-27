@@ -1,5 +1,6 @@
-// Package sqlite implements store.Store on top of an embedded SQLite database.
-// The schema is managed by goose migrations embedded in migrations/ and
+// Package sqlite implements store.Store on top of embedded SQLite databases.
+// The schemas are managed by goose migrations embedded in migrations/ (the
+// activity database) and capture_migrations/ (the captures database) and
 // applied when a store is opened.
 package sqlite
 
@@ -7,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -20,71 +22,145 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// Store is a store.Store backed by a single SQLite database.
+//go:embed capture_migrations/*.sql
+var captureMigrationFS embed.FS
+
+// Store is a store.Store backed by two SQLite databases: one for activity and
+// cache rows, and a separate one for request/response captures, so large
+// capture blobs never share a file with the activity log.
 type Store struct {
-	db       *sql.DB
-	inMemory bool
-	activity *activityRepository
-	cache    *cacheRepository
+	db         pools
+	capturesDB pools
+	inMemory   bool
+	activity   *activityRepository
+	cache      *cacheRepository
+	keyValue   *keyValueRepository
+	captures   *captureRepository
 }
 
 var _ store.Store = (*Store)(nil)
 
-// New opens a SQLite store at path and applies pending migrations. An empty
-// path creates an in-memory store that is lost on Close.
-func New(path string) (*Store, error) {
-	dsn := strings.TrimSpace(path)
-	diskFile := dsn != ""
-	if dsn == "" {
-		dsn = ":memory:"
-	}
-
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite store: %w", err)
-	}
-	// A single connection keeps an in-memory database alive (each new
-	// connection to ":memory:" would be a fresh empty database) and
-	// serializes writers for on-disk files.
-	db.SetMaxOpenConns(1)
-
+// New opens a SQLite store and applies pending migrations. path is the
+// activity database and capturesPath the captures database; an empty path
+// keeps that database in memory, lost on Close.
+//
+// The two databases are independent: activity rows name their capture by
+// capture ID, and a missing capture is not an error.
+func New(path, capturesPath string) (*Store, error) {
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, `PRAGMA busy_timeout = 5000`); err != nil {
+
+	db, err := openDB(ctx, path, migrationFS, "migrations")
+	if err != nil {
+		return nil, err
+	}
+	capturesDB, err := openDB(ctx, capturesPath, captureMigrationFS, "capture_migrations")
+	if err != nil {
 		db.Close()
-		return nil, fmt.Errorf("configure sqlite store: %w", err)
+		return nil, fmt.Errorf("captures: %w", err)
 	}
-	if diskFile {
-		var mode string
-		if err := db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&mode); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("enable sqlite store WAL mode: %w", err)
-		}
-		if !strings.EqualFold(mode, "wal") {
-			db.Close()
-			return nil, fmt.Errorf("enable sqlite store WAL mode: got %q", mode)
-		}
-	}
-	if err := runMigrations(ctx, db); err != nil {
+
+	fail := func(err error) (*Store, error) {
+		capturesDB.Close()
 		db.Close()
 		return nil, err
 	}
+
+	captures, err := newCaptureRepository(ctx, capturesDB)
+	if err != nil {
+		return fail(err)
+	}
 	s := &Store{
-		db:       db,
-		inMemory: !diskFile,
-		activity: &activityRepository{db: db},
-		cache:    &cacheRepository{db: db},
+		db:         db,
+		capturesDB: capturesDB,
+		inMemory:   db.read == db.write,
+		activity:   &activityRepository{db: db.write, read: db.read},
+		cache:      &cacheRepository{db: db.write, read: db.read},
+		keyValue:   &keyValueRepository{db: db.write, read: db.read},
+		captures:   captures,
 	}
 	// Drop cache rows that expired while the process was not running, so a
 	// long-lived database does not accumulate them.
 	if err := s.cache.Prune(ctx); err != nil {
-		db.Close()
-		return nil, err
+		return fail(err)
 	}
 	return s, nil
 }
 
-func runMigrations(ctx context.Context, db *sql.DB) error {
-	migrations, err := fs.Sub(migrationFS, "migrations")
+// pools holds the connections to one database. write has a single
+// connection, which serializes writers. In WAL mode readers do not block the
+// writer, so read is a separate pool of read-only connections and a slow
+// query never queues ahead of an insert. An in-memory database exists only
+// on its one connection, so read and write are the same pool there.
+type pools struct {
+	write *sql.DB
+	read  *sql.DB
+}
+
+func (p pools) Close() error {
+	if p.read == p.write {
+		return p.write.Close()
+	}
+	return errors.Join(p.read.Close(), p.write.Close())
+}
+
+// maxReadConns bounds the reader pool of an on-disk database.
+const maxReadConns = 4
+
+// openDB opens the SQLite database at path, or an in-memory one when path is
+// empty, and applies the migrations in dir of migrations.
+func openDB(ctx context.Context, path string, migrations fs.FS, dir string) (pools, error) {
+	dsn := strings.TrimSpace(path)
+	diskFile := dsn != ""
+	if !diskFile {
+		dsn = ":memory:"
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	// Pragmas in the DSN apply to every connection the pool opens, including
+	// one that replaces a broken connection.
+	dsn += sep + "_pragma=busy_timeout(5000)"
+
+	write, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return pools{}, fmt.Errorf("open sqlite store: %w", err)
+	}
+	write.SetMaxOpenConns(1)
+	if !diskFile {
+		if err := runMigrations(ctx, write, migrations, dir); err != nil {
+			write.Close()
+			return pools{}, err
+		}
+		return pools{write: write, read: write}, nil
+	}
+
+	var mode string
+	if err := write.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&mode); err != nil {
+		write.Close()
+		return pools{}, fmt.Errorf("enable sqlite store WAL mode: %w", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		write.Close()
+		return pools{}, fmt.Errorf("enable sqlite store WAL mode: got %q", mode)
+	}
+	if err := runMigrations(ctx, write, migrations, dir); err != nil {
+		write.Close()
+		return pools{}, err
+	}
+
+	read, err := sql.Open("sqlite", dsn+"&_pragma=query_only(1)")
+	if err != nil {
+		write.Close()
+		return pools{}, fmt.Errorf("open sqlite store readers: %w", err)
+	}
+	read.SetMaxOpenConns(maxReadConns)
+	read.SetMaxIdleConns(maxReadConns)
+	return pools{write: write, read: read}, nil
+}
+
+func runMigrations(ctx context.Context, db *sql.DB, migrationsFS fs.FS, dir string) error {
+	migrations, err := fs.Sub(migrationsFS, dir)
 	if err != nil {
 		return fmt.Errorf("sqlite store migrations: %w", err)
 	}
@@ -108,6 +184,16 @@ func (s *Store) Cache() store.CacheRepository {
 	return s.cache
 }
 
+// KeyValue implements store.Store.
+func (s *Store) KeyValue() store.KeyValueRepository {
+	return s.keyValue
+}
+
+// Captures implements store.Store.
+func (s *Store) Captures() store.CaptureRepository {
+	return s.captures
+}
+
 // IsInMemory implements store.Store.
 func (s *Store) IsInMemory() bool {
 	return s.inMemory
@@ -115,8 +201,8 @@ func (s *Store) IsInMemory() bool {
 
 // Close implements store.Store.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil || s.db.write == nil {
 		return nil
 	}
-	return s.db.Close()
+	return errors.Join(s.db.Close(), s.capturesDB.Close())
 }

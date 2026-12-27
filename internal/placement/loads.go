@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
@@ -141,13 +142,21 @@ func withoutEnv(part []byte) ([]byte, error) {
 	return yaml.Marshal(&doc)
 }
 
-// withoutModels takes the models left out out of the matrix router's sets,
-// which llama-swap checks against the models at load (0029), and drops a
+// withoutModels takes the models left out out of each group's members and of
+// the matrix router's sets, both of which llama-swap checks against the
+// models at load (0029, llama-swap 285 for the groups), and drops a
 // set left empty, and the router when no set is left. Each set Derive writes
 // is its models joined by '&', some through a variable.
 func withoutModels(top *yaml.Node, gone map[string]bool) {
 	if len(gone) == 0 {
 		return
+	}
+	if groups := mapValue(top, "groups"); groups != nil {
+		for i := 1; i < len(groups.Content); i += 2 {
+			if members := mapValue(groups.Content[i], "members"); members != nil {
+				members.Content = slices.DeleteFunc(members.Content, func(m *yaml.Node) bool { return gone[m.Value] })
+			}
+		}
 	}
 	matrix := mapValue(mapValue(mapValue(mapValue(top, "routing"), "router"), "settings"), "matrix")
 	if matrix == nil {

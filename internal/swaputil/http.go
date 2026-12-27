@@ -43,6 +43,9 @@ var (
 	ErrNoRouterFound     = fmt.Errorf("no router found for model")
 	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
 	ErrNoLocalModelFound = fmt.Errorf("local model not found")
+	ErrInferencePaused   = fmt.Errorf("all inference is paused")
+	ErrModelPaused       = fmt.Errorf("model inference is paused")
+	ErrLocksUnreadable   = fmt.Errorf("inference locks could not be read")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -85,6 +88,15 @@ func ShouldIgnoreWebsocket(r *http.Request, cfg config.Config) bool {
 // proxy). It is never written to the connection — the client is already gone —
 // so it only ever appears in the access log and the activity store.
 const StatusClientClosedRequest = 499
+
+// IsInformationalStatus reports whether code is a 1xx interim status such as
+// 100 Continue or 103 Early Hints. These precede the final response and may be
+// sent more than once, so a response recorder must forward them without
+// treating them as the response status. 101 Switching Protocols is excluded: it
+// ends the HTTP exchange and is handled through Hijack.
+func IsInformationalStatus(code int) bool {
+	return code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols
+}
 
 // StatusMarker is implemented by the response recorders in the middleware
 // chain. It lets a status be recorded for logging and metrics without writing
@@ -186,6 +198,13 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
 	case errors.Is(err, ErrNoRouterFound):
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
+	case errors.Is(err, ErrInferencePaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrInferencePaused.Error())
+	case errors.Is(err, ErrModelPaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, ErrLocksUnreadable):
+		// The cause is a store error, which is not for the client.
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrLocksUnreadable.Error())
 	default:
 		SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("unspecific error: %v", err))
 	}
@@ -227,7 +246,8 @@ func SendResponse(w http.ResponseWriter, r *http.Request, status int, message st
 // FetchContext will attempt to get the model id from the context, then
 // from an /upstream/<model> path prefix, then from the request body/query.
 // If it extracts the model it will store it in the context for downstream
-// handlers. An error will be returned when a model cannot be identified.
+// handlers. An error will be returned when a model cannot be identified. It
+// always wraps ErrNoModelInContext, plus the body read error when there was one.
 func FetchContext(r *http.Request, cfg config.Config) (ReqContextData, error) {
 	data, ok := ReadContext(r.Context())
 	if ok {
@@ -242,7 +262,13 @@ func FetchContext(r *http.Request, cfg config.Config) (ReqContextData, error) {
 		return ReqContextData{}, ErrNoModelInContext
 	}
 
-	if data, err := extractContext(r); err == nil && data.Model != "" {
+	data, err := extractContext(r)
+	if err != nil {
+		// Keep the read error so callers can tell a body over its size cap
+		// (*http.MaxBytesError) from a request that names no model.
+		return ReqContextData{}, fmt.Errorf("%w: %w", ErrNoModelInContext, err)
+	}
+	if data.Model != "" {
 		realName, _ := cfg.RealModelName(data.Model)
 		if realName == "" {
 			realName = data.Model
@@ -343,6 +369,11 @@ func ReplaceRequestModel(r *http.Request, model, replacement string) (*http.Requ
 		}
 		r.PostForm.Set("model", replacement)
 		replaceRequestBody(r, []byte(r.PostForm.Encode()))
+		// ParseForm leaves r.Form holding the old model and does nothing on a
+		// second call, so clear the parsed fields as the multipart case does:
+		// later handlers then read the model from the rewritten body.
+		r.Form = nil
+		r.PostForm = nil
 	default:
 		if err := r.ParseForm(); err != nil {
 			return r, fmt.Errorf("could not parse form: %w", err)
@@ -389,7 +420,10 @@ func replaceMultipartModel(form *multipart.Form, replacement string) ([]byte, st
 
 	for key, headers := range form.File {
 		for _, fh := range headers {
-			part, err := mw.CreateFormFile(key, fh.Filename)
+			// Reuse the part's original headers: CreateFormFile would replace
+			// the client's Content-Type (e.g. image/png) with
+			// application/octet-stream, which some upstreams reject.
+			part, err := mw.CreatePart(fh.Header)
 			if err != nil {
 				return nil, "", fmt.Errorf("error recreating form file %s: %w", key, err)
 			}
@@ -567,6 +601,22 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 	// after parsing.
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	if strings.Contains(contentType, "multipart/form-data") {
+		// Uploads larger than MaxMultiPartSize are spooled to temp files.
+		// ParseMultipartForm can set MultipartForm and still fail (a URL
+		// query parse error falls through after the read), so clean up on
+		// every path: the server only removes the form of the request it
+		// created, and middlewares pass WithContext copies. The body is
+		// restored from bodyBytes, so later handlers can parse it again;
+		// clear the parsed fields so a re-parse starts fresh instead of
+		// appending duplicate values to the old ones.
+		defer func() {
+			if r.MultipartForm != nil {
+				r.MultipartForm.RemoveAll()
+				r.MultipartForm = nil
+				r.Form = nil
+				r.PostForm = nil
+			}
+		}()
 		if err := r.ParseMultipartForm(MaxMultiPartSize); err != nil {
 			return ReqContextData{}, fmt.Errorf("error parsing multipart form: %w", err)
 		}
@@ -584,9 +634,34 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 	}, nil
 }
 
-// extractAPIKey pulls a candidate API key from the request, preferring Basic,
+// KeySource says which part of a request an API key was read from.
+type KeySource int
+
+const (
+	KeySourceNone   KeySource = iota
+	KeySourceBasic            // Authorization: Basic, password field
+	KeySourceBearer           // Authorization: Bearer
+	KeySourceHeader           // x-api-key
+)
+
+// StripAuthHeaders deletes the request headers ExtractAPIKey reads a client
+// credential from, so a proxied request does not hand the client's key to an
+// upstream.
+func StripAuthHeaders(h http.Header) {
+	h.Del("Authorization")
+	h.Del("X-Api-Key")
+}
+
+// ExtractAPIKey pulls a candidate API key from the request, preferring Basic,
 // then Bearer, then x-api-key.
 func ExtractAPIKey(r *http.Request) string {
+	key, _ := ExtractAPIKeyWithSource(r)
+	return key
+}
+
+// ExtractAPIKeyWithSource is ExtractAPIKey that also reports where the key
+// came from. An empty key has KeySourceNone.
+func ExtractAPIKeyWithSource(r *http.Request) (string, KeySource) {
 	var bearerKey, basicKey string
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		scheme, credentials, ok := strings.Cut(auth, " ")
@@ -606,10 +681,12 @@ func ExtractAPIKey(r *http.Request) string {
 
 	switch {
 	case basicKey != "":
-		return basicKey
+		return basicKey, KeySourceBasic
 	case bearerKey != "":
-		return bearerKey
-	default:
-		return r.Header.Get("x-api-key")
+		return bearerKey, KeySourceBearer
 	}
+	if key := r.Header.Get("x-api-key"); key != "" {
+		return key, KeySourceHeader
+	}
+	return "", KeySourceNone
 }

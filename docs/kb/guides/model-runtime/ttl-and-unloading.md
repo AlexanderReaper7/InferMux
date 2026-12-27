@@ -1,10 +1,10 @@
 ---
 title: Automatic model unloading with ttl
-summary: How ttl, globalTTL, unloadTimeout and Docker cmdStop interact, plus how to unload on demand.
+summary: How ttl, globalTTL, unloadTimeout and Docker cmdStop interact, plus how to unload on demand or pause inference.
 category: guides
-tags: [ttl, unload, vram, memory, idle, docker, container, cmd-stop]
-config_keys: [globalTTL, unloadTimeout, models.*.ttl, models.*.unloadTimeout, models.*.cmdStop]
-updated: 2026-08-25
+tags: [ttl, unload, vram, memory, idle, docker, container, cmd-stop, pause, resume, gaming]
+config_keys: [globalTTL, unloadTimeout, models.*.ttl, models.*.unloadTimeout, models.*.cmdStop, models.*.compat.ignoreWebsockets]
+updated: 2026-12-19
 ---
 
 # Automatic model unloading with ttl
@@ -39,6 +39,10 @@ So `globalTTL: 600` with no per-model `ttl` unloads every model after 10
 minutes idle. A model that should stay resident sets `ttl: 0` to opt out.
 
 The timer measures **inactivity**, not lifetime — it resets on every request.
+Websocket traffic is not a request here when `compat.ignoreWebsockets` is on,
+which it always is for ComfyUI, so a long render you watch over its websocket
+counts as idle and can be unloaded. Use a longer `ttl`, or `ttl: 0`; see
+`guides/upstreams/comfyui`.
 
 ## `unloadTimeout` is a different thing
 
@@ -82,6 +86,33 @@ $ curl -X POST http://localhost:8080/api/models/unload/qwen-coder
 
 The web UI's model list has an unload button per model that hits the same
 endpoint.
+
+## Pausing inference
+
+An unload only lasts until the next request loads a model again. To keep the
+GPU free, for example while playing a game, pause inference:
+
+```console
+$ curl -X POST http://localhost:8080/api/models/pause    # unload all, reject requests
+$ curl -X POST http://localhost:8080/api/models/resume
+
+# Pause or resume only one model
+$ curl -X POST http://localhost:8080/api/models/pause/qwen-coder
+$ curl -X POST http://localhost:8080/api/models/resume/qwen-coder
+```
+
+The model can be named by an alias; the lock is on the model it resolves to, so
+it also applies through every other alias, selector or profile that leads there.
+The Models page has per-model Lock / Unlock buttons and a global Lock / Unlock
+button; a banner across the top shows while global inference is locked.
+
+While paused, requests for an affected local model (`/v1/...`, `/upstream/...`,
+`/comfyui/...`, `/audiocpp/...`) get a `503`, and startup preloading is skipped.
+Requests that are running when you pause are stopped with their model. Peer
+models are not affected. Pause state is saved in the configured store and kept
+across restarts and config reloads. It stays with that store: after a change to
+the store's path, the locks saved at the new path apply. An in-memory store
+loses them on restart, or when a reload changes the store settings.
 
 ## Picking a value
 

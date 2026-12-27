@@ -108,13 +108,13 @@ func liveDaemon(t *testing.T, proxy string) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	logs := logmon.NewGroup(io.Discard, true, true, true)
-	srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil)
+	srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,16 +161,16 @@ func TestAWipeDropsTheBoardsBodiesAndLlamaSwapsCaptures(t *testing.T) {
 	// llama-swap stores its capture once the reply has ended, after the client
 	// has it.
 	var activity []struct {
-		ID         int  `json:"id"`
-		HasCapture bool `json:"has_capture"`
+		CaptureID  string `json:"capture_id"`
+		HasCapture bool   `json:"has_capture"`
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		_, body := get("/api/metrics/activity")
 		var page struct {
 			Data []struct {
-				ID         int  `json:"id"`
-				HasCapture bool `json:"has_capture"`
+				CaptureID  string `json:"capture_id"`
+				HasCapture bool   `json:"has_capture"`
 			} `json:"data"`
 		}
 		if json.Unmarshal([]byte(body), &page) == nil && len(page.Data) == 1 && page.Data[0].HasCapture {
@@ -182,7 +182,7 @@ func TestAWipeDropsTheBoardsBodiesAndLlamaSwapsCaptures(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	capture := fmt.Sprintf("/api/captures/%d", activity[0].ID)
+	capture := "/api/captures/" + activity[0].CaptureID
 	if status, body := get(capture); status != 200 || !strings.Contains(body, `"resp_body"`) {
 		t.Fatalf("capture before the wipe: %d %s", status, body)
 	}
@@ -247,30 +247,30 @@ func TestCapturesAreClosedToAKeyWithAnAllowList(t *testing.T) {
 	if rec, _ := g.send("me", ask("POST", chatPath, asJSON, `{"model":"other","messages":[{"role":"user","content":"a private question"}]}`)); rec.Code != 200 {
 		t.Fatalf("the chat answered %d %s", rec.Code, rec.Body)
 	}
-	id := 0
-	for deadline := time.Now().Add(5 * time.Second); id == 0; time.Sleep(20 * time.Millisecond) {
+	id := ""
+	for deadline := time.Now().Add(5 * time.Second); id == ""; time.Sleep(20 * time.Millisecond) {
 		rec, _ := g.send("may-chat", ask("GET", "/api/metrics/activity", "", ""))
 		var page struct {
 			Data []struct {
-				ID         int  `json:"id"`
-				HasCapture bool `json:"has_capture"`
+				CaptureID  string `json:"capture_id"`
+				HasCapture bool   `json:"has_capture"`
 			} `json:"data"`
 		}
 		if json.Unmarshal(rec.Body.Bytes(), &page) == nil && len(page.Data) == 1 && page.Data[0].HasCapture {
-			id = page.Data[0].ID
+			id = page.Data[0].CaptureID
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("no captured activity row for a key with an allow list: %d %s", rec.Code, rec.Body)
 		}
 	}
 	for key, want := range map[string]int{"may-chat": 403, "me": 200, "nightly": 200} {
-		rec, _ := g.send(key, ask("GET", fmt.Sprintf("/api/captures/%d", id), "", ""))
+		rec, _ := g.send(key, ask("GET", "/api/captures/"+id, "", ""))
 		if held := strings.Contains(rec.Body.String(), `"req_body"`); rec.Code != want || held != (want == 200) {
 			t.Errorf("%s: answered %d %s, want %d", key, rec.Code, rec.Body, want)
 		}
 	}
 	// A path that only cleans up to the route's must not get around the check.
-	for _, path := range []string{"/api//captures/%d", "/api/./captures/%d", "/api/%%63aptures/%d"} {
+	for _, path := range []string{"/api//captures/%s", "/api/./captures/%s", "/api/%%63aptures/%s"} {
 		if rec, _ := g.send("may-chat", ask("GET", fmt.Sprintf(path, id), "", "")); rec.Code == 200 {
 			t.Errorf("%s answered 200", path)
 		}

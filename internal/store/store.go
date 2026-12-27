@@ -4,11 +4,14 @@
 // interfaces here so a backend can be swapped or faked without touching them.
 package store
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Store is the root of data access. It groups one repository per kind of
-// persisted data, all backed by the same underlying database, and owns that
-// database's lifecycle.
+// persisted data and owns the lifecycle of the databases behind them.
+// Captures live in their own database, separate from activity and cache.
 type Store interface {
 	// Activity returns the repository for request activity log rows.
 	Activity() ActivityRepository
@@ -16,11 +19,17 @@ type Store interface {
 	// Cache returns the repository for cached key/blob records.
 	Cache() CacheRepository
 
-	// IsInMemory reports whether the backing database is not persisted to
+	// KeyValue returns the repository for persistent JSON values.
+	KeyValue() KeyValueRepository
+
+	// Captures returns the repository for request/response captures.
+	Captures() CaptureRepository
+
+	// IsInMemory reports whether the activity database is not persisted to
 	// disk. In-memory stores are bounded by pruning rather than by disk.
 	IsInMemory() bool
 
-	// Close releases the backing database. It is safe to call more than once.
+	// Close releases the backing databases. It is safe to call more than once.
 	Close() error
 }
 
@@ -37,6 +46,12 @@ type ActivityRepository interface {
 
 	// Stats aggregates totals and speed histograms over the matching entries.
 	Stats(ctx context.Context, query ActivityStatsQuery) (ActivityStats, error)
+
+	// Overview groups activity over a bounded time window by bucket and model.
+	Overview(ctx context.Context, filter ActivityFilter, bucket time.Duration) (ActivityOverview, error)
+
+	// Diagnostics summarizes performance and reporting coverage for the same window.
+	Diagnostics(ctx context.Context, filter ActivityFilter, bucket time.Duration) (ActivityDiagnostics, error)
 
 	// Prune deletes all but the newest maxRows entries. A maxRows of zero or
 	// less is a no-op.

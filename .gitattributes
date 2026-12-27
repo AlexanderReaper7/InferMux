@@ -2,3 +2,6 @@
 # `git config merge.ours.driver true` once per clone (AGENTS.md). AGENTS.md
 # and CLAUDE.md merge as usual (0027).
 README.md merge=ours
+# write the commit hash into .git-commit in `git archive` output, such as
+# GitHub release tarballs, so builds without a .git directory can read it
+/.git-commit export-subst

@@ -6,42 +6,79 @@ import (
 	"time"
 )
 
-// TokenMetrics holds token usage and performance metrics.
+// TokenMetrics holds token usage and performance metrics. Every upstream's
+// numbers are normalized to the meanings below; -1 means not reported.
 type TokenMetrics struct {
-	CachedTokens    int     `json:"cache_tokens"`
-	DraftTokens     int     `json:"draft_tokens"`
-	DraftAccTokens  int     `json:"draft_acc_tokens"`
-	InputTokens     int     `json:"input_tokens"`
-	OutputTokens    int     `json:"output_tokens"`
+	// CachedTokens is the part of InputTokens served from the prompt cache
+	// instead of being processed.
+	CachedTokens int `json:"cache_tokens"`
+	// DraftTokens is the number of speculative tokens drafted and
+	// DraftAccTokens how many of them were accepted.
+	DraftTokens    int `json:"draft_tokens"`
+	DraftAccTokens int `json:"draft_acc_tokens"`
+	// DraftRounds is the number of speculative decoding rounds. Only some
+	// servers report it (e.g. TensorFold); -1 means not reported.
+	DraftRounds int `json:"draft_rounds"`
+	// InputTokens is the whole prompt, cached tokens included.
+	InputTokens int `json:"input_tokens"`
+	// OutputTokens is every generated token, reasoning included.
+	OutputTokens int `json:"output_tokens"`
+	// PromptMs and DecodeMs are the server-reported durations of the
+	// prefill and decode phases. Servers that split their timings report
+	// them; -1 means not reported.
+	PromptMs int `json:"prompt_ms"`
+	DecodeMs int `json:"decode_ms"`
+	// QueueMs is how long the request waited in the server queue before
+	// processing, and CacheRestoreMs how long KV-cache state was restored
+	// before prefill. Only Gufo reports either; -1 means not reported.
+	QueueMs        int `json:"queue_ms"`
+	CacheRestoreMs int `json:"cache_restore_ms"`
+	// ReasoningTokens is the reasoning share of OutputTokens.
+	ReasoningTokens int `json:"reasoning_tokens"`
+	// PromptPerSecond is the prefill rate: uncached prompt tokens
+	// (InputTokens - CachedTokens) per second of prompt processing.
 	PromptPerSecond float64 `json:"prompt_per_second"`
+	// TokensPerSecond is the decode rate: OutputTokens per second of
+	// generation, prefill time excluded.
 	TokensPerSecond float64 `json:"tokens_per_second"`
 }
 
 // ActivityLogEntry represents parsed token statistics from llama-server logs.
 type ActivityLogEntry struct {
-	ID              int               `json:"id"`
-	Timestamp       time.Time         `json:"timestamp"`
-	Src             string            `json:"src"`
-	Model           string            `json:"model"`
-	ReqPath         string            `json:"req_path"`
-	RespContentType string            `json:"resp_content_type"`
-	RespStatusCode  int               `json:"resp_status_code"`
-	Tokens          TokenMetrics      `json:"tokens"`
-	DurationMs      int               `json:"duration_ms"`
-	HasCapture      bool              `json:"has_capture"`
-	ErrorMsg        string            `json:"error_msg,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
+	ID        int       `json:"id"`
+	Timestamp time.Time `json:"timestamp"`
+	Src       string    `json:"src"`
+	Model     string    `json:"model"`
+	// Task is the kind of inference (chat, embedding, ...); see hint.Task.
+	Task string `json:"task,omitempty"`
+	// Route is "local" or "peer"; PeerID names the peer for peer requests.
+	Route           string       `json:"route,omitempty"`
+	PeerID          string       `json:"peer_id,omitempty"`
+	ReqPath         string       `json:"req_path"`
+	RespContentType string       `json:"resp_content_type"`
+	RespStatusCode  int          `json:"resp_status_code"`
+	Tokens          TokenMetrics `json:"tokens"`
+	DurationMs      int          `json:"duration_ms"`
+	// CaptureID names this row's request/response capture, or is empty
+	// when none was taken. A set CaptureID does not guarantee the capture
+	// still exists: captures are pruned by size. HasCapture reports that.
+	CaptureID  string            `json:"capture_id,omitempty"`
+	HasCapture bool              `json:"has_capture"`
+	ErrorMsg   string            `json:"error_msg,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
 }
 
 // ActivityFilter narrows which activity rows a query matches. The zero value
 // matches every row, and each field is independent: set fields are ANDed.
 type ActivityFilter struct {
-	Models    []string  // model IN (...); blank entries are ignored, empty matches all models
-	Start     time.Time // inclusive lower bound on Timestamp; zero is unbounded
-	End       time.Time // inclusive upper bound on Timestamp; zero is unbounded
-	MinID     int       // inclusive lower bound on ID; 0 is unbounded
-	MaxID     int       // inclusive upper bound on ID; 0 is unbounded
-	SrcPrefix string    // literal source prefix; empty matches every source
+	Models     []string       // model IN (...); blank entries are ignored, empty matches all models
+	ModelScope []string       // same filter using qualified peer model IDs
+	Start      time.Time      // inclusive lower bound on Timestamp; zero is unbounded
+	End        time.Time      // inclusive upper bound on Timestamp; zero is unbounded
+	BucketZone *time.Location // graph bucket alignment; nil uses UTC
+	MinID      int            // inclusive lower bound on ID; 0 is unbounded
+	MaxID      int            // inclusive upper bound on ID; 0 is unbounded
+	SrcPrefix  string         // literal source prefix; empty matches every source
 }
 
 // ActivityQuery selects one page of activity rows.
@@ -77,6 +114,7 @@ var activitySortKeys = []string{
 	"time",
 	"model",
 	"src",
+	"task",
 	"req_path",
 	"resp_status_code",
 	"resp_content_type",
@@ -84,6 +122,12 @@ var activitySortKeys = []string{
 	"prompt",
 	"generated",
 	"drafted",
+	"draft_acc_per_round",
+	"draft_per_round",
+	"prompt_ms",
+	"decode_ms",
+	"queue_ms",
+	"cache_restore_ms",
 	"prompt_speed",
 	"gen_speed",
 	"duration",
@@ -135,6 +179,59 @@ type ActivityStats struct {
 	TotalCacheTokens    int            `json:"total_cache_tokens"`
 	PromptHistogram     *HistogramData `json:"prompt_histogram"`
 	GenerationHistogram *HistogramData `json:"gen_histogram"`
+}
+
+// ActivityUsage sums the reported token counts and counts recorded requests.
+// Cached tokens are included in input tokens. TimedInputTokens counts uncached
+// input with a known or estimated prefill time. TimedOutputTokens does the
+// same for decode time. PromptMs and DecodeMs sum those respective times.
+type ActivityUsage struct {
+	Requests          int64   `json:"requests"`
+	HTTPError         int64   `json:"http_errors"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CacheTokens       int64   `json:"cache_tokens"`
+	TimedInputTokens  int64   `json:"timed_input_tokens"`
+	TimedOutputTokens int64   `json:"timed_output_tokens"`
+	PromptMs          float64 `json:"prompt_ms"`
+	DecodeMs          float64 `json:"decode_ms"`
+}
+
+func (u *ActivityUsage) Add(other ActivityUsage) {
+	u.Requests += other.Requests
+	u.HTTPError += other.HTTPError
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.CacheTokens += other.CacheTokens
+	u.TimedInputTokens += other.TimedInputTokens
+	u.TimedOutputTokens += other.TimedOutputTokens
+	u.PromptMs += other.PromptMs
+	u.DecodeMs += other.DecodeMs
+}
+
+type ActivityUsageBucket struct {
+	Start int64 `json:"start"` // unix seconds
+	ActivityUsage
+}
+
+type ActivityModelUsage struct {
+	Model string `json:"model"`
+	ActivityUsage
+}
+
+type RecordedActivityModel struct {
+	ID     string `json:"id"`
+	PeerID string `json:"peer_id,omitempty"`
+}
+
+type ActivityOverview struct {
+	Start          int64                   `json:"start"` // unix seconds
+	End            int64                   `json:"end"`
+	BucketSeconds  int64                   `json:"bucket_seconds"`
+	Buckets        []ActivityUsageBucket   `json:"buckets"`
+	HourlyTokens   []ActivityUsageBucket   `json:"hourly_tokens,omitempty"`
+	Models         []ActivityModelUsage    `json:"models"`
+	RecordedModels []RecordedActivityModel `json:"recorded_models"`
 }
 
 // HistogramData is a binned distribution with percentile summaries.

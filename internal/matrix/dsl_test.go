@@ -46,6 +46,17 @@ func TestDSL_Tokenize(t *testing.T) {
 				{typ: tokEOF},
 			},
 		},
+		{
+			name: "namespaced reference", input: "+auto:orphans & x",
+			expect: []token{
+				{typ: tokRef, val: "auto:orphans"},
+				{typ: tokAnd, val: "&"},
+				{typ: tokIdent, val: "x"},
+				{typ: tokEOF},
+			},
+		},
+		{name: "bare namespaced name", input: "auto:orphans", errMsg: "unexpected character ':'"},
+		{name: "bare model with colon", input: "qwen3:32b", errMsg: "unexpected character ':'"},
 		{name: "empty ref", input: "+", errMsg: "expected set name after '+'"},
 		{name: "invalid character", input: "a @ b", errMsg: "unexpected character"},
 	}
@@ -144,7 +155,7 @@ func TestProgram_OverlappingReferences(t *testing.T) {
 		{Name: "extended", DSL: "target & +base & b"},
 	}, models)
 
-	result := program.Solve("target", []string{"a", "b"}, nil)
+	result := program.Solve("target", []string{"a", "b"}, nil, nil)
 	assert.Empty(t, result.Evict)
 	assert.Equal(t, []string{"a", "b", "target"}, result.TargetSet)
 }
@@ -178,7 +189,7 @@ func TestProgram_CompileErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Compile(tt.defs, resolve)
+			_, err := Compile(tt.defs, resolve, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.errMsg)
 		})
@@ -200,7 +211,7 @@ func TestProgram_NoExpansionLimit(t *testing.T) {
 	}
 	running = append(running, "outside")
 
-	result := program.Solve("target", running, nil)
+	result := program.Solve("target", running, nil, nil)
 	assert.Equal(t, []string{"outside"}, result.Evict)
 	assert.Equal(t, "large", result.SetName)
 	assert.Len(t, result.TargetSet, dimensions+1)
@@ -218,7 +229,7 @@ func TestProgram_MoreThan64RelevantModels(t *testing.T) {
 	}}, models)
 
 	running := append(append([]string(nil), models[1:]...), "outside")
-	result := program.Solve("target", running, nil)
+	result := program.Solve("target", running, nil, nil)
 	assert.Equal(t, []string{"outside"}, result.Evict)
 	assert.Len(t, result.TargetSet, modelCount+1)
 }
@@ -229,7 +240,7 @@ func TestProgram_DominatedProjection(t *testing.T) {
 		DSL:  "target & (a | (a & b))",
 	}}, []string{"target", "a", "b"})
 
-	result := program.Solve("target", []string{"a", "b"}, nil)
+	result := program.Solve("target", []string{"a", "b"}, nil, nil)
 	assert.Empty(t, result.Evict)
 	assert.Equal(t, []string{"a", "b", "target"}, result.TargetSet)
 }
@@ -240,7 +251,7 @@ func TestProgram_TargetAbsent(t *testing.T) {
 		DSL:  "a & b",
 	}}, []string{"a", "b"})
 
-	result := program.Solve("missing", []string{"a", "b"}, nil)
+	result := program.Solve("missing", []string{"a", "b"}, nil, nil)
 	assert.Equal(t, []string{"a", "b"}, result.Evict)
 	assert.Equal(t, []string{"missing"}, result.TargetSet)
 	assert.Empty(t, result.SetName)
@@ -254,7 +265,7 @@ func compileIdentity(t *testing.T, definitions []Definition, models []string) *P
 	}
 	program, err := Compile(definitions, func(name string) (string, bool) {
 		return name, known[name]
-	})
+	}, nil)
 	require.NoError(t, err)
 	return program
 }

@@ -34,13 +34,13 @@ type Swapper interface {
 	// live: every process that is not stopped, unioned with the targets of
 	// in-flight swaps the scheduler has already committed to (which are not yet
 	// visible in process state). The planner does not inspect process state
-	// itself. Pure decision; must not log.
-	EvictionFor(target string, running []string) []string
+	// itself. inFlight holds request counts by model and is read-only for the
+	// duration of the call. Pure decision; must not log.
+	EvictionFor(target string, running []string, inFlight map[string]int) []string
 
-	// OnSwapStart runs once at the start of every swap, with the same running
-	// set EvictionFor was given for this decision. Planners may log their
-	// decision here at whatever verbosity they choose.
-	OnSwapStart(target string, running []string)
+	// OnSwapStart runs once per committed swap with the same inputs as
+	// EvictionFor. Planners may log their decision here.
+	OnSwapStart(target string, running []string, inFlight map[string]int)
 }
 
 // Scheduler decides what happens to each event the router's run loop receives.
@@ -66,6 +66,23 @@ type Scheduler interface {
 	// swap waiters and queued requests). Process teardown is the baseRouter's
 	// responsibility.
 	OnShutdown(err error)
+	// Evictions reports, for each target, what starting it would cost right
+	// now, using the same planner inputs as an arriving request. It
+	// is read-only: it never queues, starts or stops anything. Unknown targets
+	// are omitted from the result.
+	Evictions(targets []string) map[string]Eviction
+}
+
+// Eviction describes what serving a target would cost at the moment it was
+// computed. Models is nil when the target can serve without stopping anything,
+// including when it is already running. Cost is the sum of evict_cost for
+// Models, so it can be zero even when Models is not empty. State is the
+// target's process state, reported as StateStarting while a swap to it is in
+// flight but not yet visible in process state.
+type Eviction struct {
+	Models []string
+	Cost   int64
+	State  process.ProcessState
 }
 
 // Effects is implemented by the baseRouter. The scheduler calls back through it
@@ -80,7 +97,9 @@ type Effects interface {
 	// set it hands the Swapper.
 	RunningModels() map[string]process.ProcessState
 	// StartSwap launches the swap goroutine for modelID, stopping evict first.
-	StartSwap(modelID string, evict []string)
+	// Its result identifies this generation. The returned function cancels the
+	// swap and blocks until it exits, without needing OnSwapDone to run.
+	StartSwap(modelID string, generation uint64, evict []string) func()
 	// GrantError responds to a caller with an error.
 	GrantError(req HandlerReq, err error)
 	// GrantServe hands a caller the wrapped handler for modelID and reports
@@ -126,8 +145,9 @@ type HandlerResp struct {
 
 // SwapDone is reported by a swap goroutine when its target is ready (or failed).
 type SwapDone struct {
-	ModelID string
-	Err     error
+	ModelID    string
+	Generation uint64
+	Err        error
 }
 
 // ServeDoneEvent is reported when a tracked ServeHTTP handler returns.

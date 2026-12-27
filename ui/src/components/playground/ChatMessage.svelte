@@ -110,10 +110,6 @@
   let showRaw = $state(false);
   let isEditing = $state(false);
   let editContent = $state("");
-  // In-place editing suits a mouse and a wide page. On a phone the on-screen
-  // keyboard covers half the screen, so the edit opens in a sheet that
-  // tracks the keyboard instead.
-  let editInDialog = $derived($screenWidth === "xs" || $screenWidth === "sm");
   let showEditDialog = $state(false);
   let showReasoning = $state(false);
   let modalImageUrl = $state<string | null>(null);
@@ -126,7 +122,8 @@
   }
 
   function startEdit() {
-    if (editInDialog) {
+    // A keyboard can shrink the visual viewport on wide touch screens too.
+    if ($screenWidth === "xs" || $screenWidth === "sm" || window.matchMedia("(pointer: coarse)").matches) {
       showEditDialog = true;
       return;
     }
@@ -215,7 +212,7 @@
   }
 </script>
 
-<div class="flex min-w-0 flex-col {role === 'user' ? 'items-end' : 'items-start'}" class:mb-4={!isReasoningOnly}>
+<div class="flex min-w-0 flex-col [overflow-wrap:anywhere] {role === 'user' ? 'items-end' : 'items-start'}" class:mb-4={!isReasoningOnly}>
   {#if role === "assistant"}
     <!-- Replies sit directly on the page: no box, full width, so a phone
          gets the whole line for the text. -->
@@ -251,7 +248,7 @@
             {/if}
           </button>
           {#if showReasoning}
-            <div class="border-border text-muted-foreground mt-1 mb-2 whitespace-pre-wrap border-l-2 pl-3 text-sm break-words">
+            <div class="border-border text-muted-foreground mt-1 mb-2 whitespace-pre-wrap border-l-2 pl-3 text-sm">
               {reasoning_content}{#if isReasoning}<span class="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-current"></span>{/if}
             </div>
           {/if}
@@ -289,9 +286,9 @@
         </div>
       {/if}
       {#if showRaw}
-        <div class="whitespace-pre-wrap font-mono text-sm break-words">{textContent}</div>
+        <div class="whitespace-pre-wrap font-mono text-sm">{textContent}</div>
       {:else}
-        <div class="prose prose-sm dark:prose-invert max-w-none min-w-0 break-words" use:codeBlockCopy>
+        <div class="prose prose-sm dark:prose-invert max-w-none min-w-0" use:codeBlockCopy>
           {#each renderedParts.blocks as block (block.id)}
             {@html block.html}
           {/each}
@@ -374,7 +371,12 @@
     <div class="group flex min-w-0 flex-col items-end {isEditing ? 'w-full sm:w-4/5' : 'max-w-[85%]'}">
       {#if isEditing}
         <div class="flex w-full flex-col gap-2">
-          <Textarea class="resize-none" rows={3} bind:value={editContent} onkeydown={handleKeyDown} />
+          <Textarea
+            class="max-h-[min(24rem,50dvh)] resize-none overflow-y-auto"
+            rows={3}
+            bind:value={editContent}
+            onkeydown={handleKeyDown}
+          />
           <div class="flex justify-end gap-1">
             <Button variant="ghost" size="sm" onclick={cancelEdit} title="Cancel">
               <X />
@@ -387,7 +389,7 @@
           </div>
         </div>
       {:else}
-        <div class="bg-primary text-primary-foreground rounded-2xl rounded-br-md px-3.5 py-2 sm:px-4">
+        <div class="bg-primary text-primary-foreground min-w-0 max-w-full rounded-2xl rounded-br-md px-3.5 py-2 sm:px-4">
           {#if hasImages}
             <div class="flex flex-wrap gap-2" class:mb-2={hasMessageText}>
               {#each imageUrls as imageUrl, idx (idx)}
@@ -405,7 +407,7 @@
             </div>
           {/if}
           {#if hasMessageText}
-            <div class="whitespace-pre-wrap break-words">{textContent}</div>
+            <div class="whitespace-pre-wrap">{textContent}</div>
           {/if}
         </div>
       {/if}
@@ -418,7 +420,7 @@
             cached={stats?.cachedTokens}
           />
           <div
-            class="-mr-1 flex items-center gap-0.5 transition-opacity md:focus-within:opacity-100 md:group-hover:opacity-100 {copied ? 'md:opacity-100' : 'md:opacity-0'}"
+            class="-mr-1 flex items-center gap-0.5 transition-opacity md:pointer-fine:focus-within:opacity-100 md:pointer-fine:group-hover:opacity-100 {copied ? '' : 'md:pointer-fine:opacity-0'}"
           >
             {#if hasMessageText}
               <Button
@@ -589,7 +591,7 @@
   }
 
   .prose :global(a) {
-    color: var(--primary);
+    color: var(--link);
     text-decoration: underline;
   }
 

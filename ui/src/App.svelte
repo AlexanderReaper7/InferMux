@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import type { Component, ComponentType, SvelteComponent } from "svelte";
-  import Router from "svelte-spa-router";
+  import Router, { replace } from "svelte-spa-router";
   import { wrap } from "svelte-spa-router/wrap";
   import AppSidebar from "./components/AppSidebar.svelte";
   import RouteLoadingImpl from "./components/RouteLoading.svelte";
@@ -11,15 +11,19 @@
   import { Separator } from "$lib/components/ui/separator/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
-  import { Check, ChevronDown } from "@lucide/svelte";
+  import { Check, ChevronDown, FlaskConical, Loader2, Lock } from "@lucide/svelte";
   import {
     activeProfile,
     checkPerformanceEnabled,
     enableAPIEvents,
+    helpAgentEnabled,
+    inferencePaused,
     profiles,
+    setInferencePaused,
     setActiveProfile,
+    pendingProfileSwitch,
   } from "./stores/api";
-  import { initScreenWidth, initSystemThemeListener, isDarkMode, themeName, appTitle, connectionState } from "./stores/theme";
+  import { initScreenWidth } from "./stores/theme";
   import { currentRoute } from "./stores/route";
   import { selectedPlaygroundTab, playgroundTabs } from "./stores/playground";
   import { sidebarOpen, sidebarWidth } from "./stores/sidebar";
@@ -83,17 +87,30 @@
     return routeTitles[$currentRoute] ?? "Activity";
   });
 
+  // While inference is locked a banner is fixed across the top of the window.
+  // --banner-h pushes the layout, including the fixed sidebar, down by its
+  // height; it is 0px otherwise.
+  let bannerHeight = $derived($inferencePaused ? "2.25rem" : "0px");
+  let resuming = $state(false);
+
+  async function handleResume(): Promise<void> {
+    resuming = true;
+    try {
+      await setInferencePaused(false);
+    } catch (error) {
+      console.error(error);
+    } finally {
+      resuming = false;
+    }
+  }
+
   const noProfileValue = "__none__";
-  let switchingProfile = $state(false);
 
   async function handleProfileChange(value: string): Promise<void> {
-    switchingProfile = true;
     try {
       await setActiveProfile(value === noProfileValue ? null : value);
     } catch (error) {
       console.error(error);
-    } finally {
-      switchingProfile = false;
     }
   }
 
@@ -105,21 +122,6 @@
     currentRoute.set(loc ?? (typeof route === "string" ? route : "/"));
   }
 
-  $effect(() => {
-    document.documentElement.classList.toggle("dark", $isDarkMode);
-  });
-
-  $effect(() => {
-    const el = document.documentElement;
-    if ($themeName === "default") el.removeAttribute("data-theme");
-    else el.setAttribute("data-theme", $themeName);
-  });
-
-  $effect(() => {
-    const icon = $connectionState === "connecting" ? "\u{1F7E1}" : $connectionState === "connected" ? "\u{1F7E2}" : "\u{1F534}";
-    document.title = `${icon} ${$appTitle}`;
-  });
-
   // Playground and Help are always mounted (rather than routed) so they keep
   // their state when the user navigates away -- a chat that is still streaming
   // survives a look at the logs. Both are still lazy-loaded on app start so
@@ -128,9 +130,13 @@
   let PlaygroundComponent = $state<Component | null>(null);
   let HelpComponent = $state<Component | null>(null);
 
+  // helpagent.disable in the config hides Help; a bookmarked /help goes home.
+  $effect(() => {
+    if (!$helpAgentEnabled && $currentRoute === "/help") replace("/");
+  });
+
   onMount(() => {
     const cleanupScreenWidth = initScreenWidth();
-    const cleanupSystemTheme = initSystemThemeListener();
     enableAPIEvents(true);
     checkPerformanceEnabled();
     import("./routes/Playground.svelte").then((m) => {
@@ -142,21 +148,46 @@
 
     return () => {
       cleanupScreenWidth();
-      cleanupSystemTheme();
       enableAPIEvents(false);
     };
   });
 </script>
 
 <Tooltip.Provider>
+  {#if $inferencePaused}
+    <div
+      role="status"
+      class="bg-warning text-black fixed inset-x-0 top-0 z-30 flex h-9 items-center justify-center gap-2 px-4 text-sm font-medium"
+    >
+      <Lock class="size-4 shrink-0" />
+      <span class="truncate">
+        Inference is locked.<span class="hidden sm:inline">{" "}All inference requests are rejected until you unlock.</span>
+      </span>
+      <button
+        type="button"
+        class="ml-1 flex h-6 shrink-0 items-center gap-1 rounded-md border border-black/30 bg-white/80 px-2 text-xs font-medium text-black hover:bg-white disabled:opacity-60"
+        onclick={handleResume}
+        disabled={resuming}
+      >
+        {#if resuming}
+          <Loader2 class="size-3 animate-spin" />
+        {:else}
+          <Lock class="size-3" />
+        {/if}
+        Unlock
+      </button>
+    </div>
+  {/if}
   <Sidebar.Provider
+    class="pt-(--banner-h)"
+    style="--banner-h: {bannerHeight};"
     open={$sidebarOpen}
     onOpenChange={(v) => sidebarOpen.set(v)}
     width={$sidebarWidth}
     onWidthChange={(w) => sidebarWidth.set(w)}
   >
     <AppSidebar />
-    <Sidebar.Inset class="h-screen min-w-0 overflow-hidden">
+    <Sidebar.Inset class="h-[calc(100vh-var(--banner-h))] min-w-0 overflow-hidden">
       <header
         class="bg-background sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b px-4"
       >
@@ -188,6 +219,21 @@
           <h2 class="hidden truncate pb-0 text-sm font-semibold sm:block">{sectionTitle}</h2>
         {:else}
           <h2 class="truncate pb-0 text-sm font-semibold">{sectionTitle}</h2>
+          {#if $currentRoute === "/performance"}
+            <a
+              href="https://github.com/mostlygeek/llama-swap/discussions/771"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Performance monitoring is experimental. Share feedback in discussion #771."
+              class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400"
+            >
+              <FlaskConical class="size-3.5" aria-label="Experimental" />
+              <!-- icon only on the narrowest screens, so the profile selector fits -->
+              <span class="hidden min-[400px]:inline"
+                >Experimental<span class="hidden sm:inline">, please share feedback</span></span
+              >
+            </a>
+          {/if}
         {/if}
         {#if $profiles.length > 0}
           <div class="ml-auto flex items-center gap-2">
@@ -200,7 +246,7 @@
               <Select.Trigger
                 class="w-40"
                 aria-label="Active profile"
-                disabled={switchingProfile}
+                disabled={$pendingProfileSwitch !== undefined}
               >
                 {$activeProfile ?? "None"}
               </Select.Trigger>
@@ -215,7 +261,7 @@
         {/if}
       </header>
 
-      <main class="min-h-0 flex-1 overflow-auto p-4">
+      <main class="min-h-0 flex-1 overflow-auto p-2 sm:p-4">
         <div class="h-full" class:hidden={$currentRoute !== "/playground"}>
           {#if PlaygroundComponent}
             <PlaygroundComponent />
@@ -223,13 +269,15 @@
             <RouteLoading />
           {/if}
         </div>
-        <div class="h-full" class:hidden={$currentRoute !== "/help"}>
-          {#if HelpComponent}
-            <HelpComponent />
-          {:else}
-            <RouteLoading />
-          {/if}
-        </div>
+        {#if $helpAgentEnabled}
+          <div class="h-full" class:hidden={$currentRoute !== "/help"}>
+            {#if HelpComponent}
+              <HelpComponent />
+            {:else}
+              <RouteLoading />
+            {/if}
+          </div>
+        {/if}
         <div class="h-full" class:hidden={$currentRoute === "/playground" || $currentRoute === "/help"}>
           <Router {routes} on:routeLoaded={handleRouteLoaded} />
         </div>

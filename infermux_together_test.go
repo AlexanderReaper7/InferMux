@@ -107,13 +107,13 @@ func newGroupRig(t *testing.T, agentCmd string) *groupRig {
 	if cfg.Routing.Router.Use != "matrix" {
 		t.Fatalf("router %q", cfg.Routing.Router.Use)
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	logs := logmon.NewGroup(io.Discard, true, true, true)
-	rig.srv, err = server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil)
+	rig.srv, err = server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

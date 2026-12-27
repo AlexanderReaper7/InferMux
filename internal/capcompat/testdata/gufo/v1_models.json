@@ -1,0 +1,18 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "qwen4-35B-gufo",
+      "object": "model",
+      "created": 1797350017,
+      "owned_by": "gufo",
+      "context_length": 1048576,
+      "architecture": {
+        "input_modalities": [
+          "text",
+          "image"
+        ]
+      }
+    }
+  ]
+}

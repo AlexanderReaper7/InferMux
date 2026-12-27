@@ -87,16 +87,17 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	srv, err := server.New(cfg, logmon.NewGroup(io.Discard, true, true, true), nil, st, server.BuildInfo{}, nil, nil)
+	srv, err := server.New(cfg, logmon.NewGroup(io.Discard, true, true, true), nil, st, server.BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Shutdown(5 * time.Second)
+	srv.StartPreload()
 
 	select {
 	case ok := <-preloaded:

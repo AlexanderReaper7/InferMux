@@ -314,7 +314,9 @@ def run(cfg, signed, off):
         def open_tab(tab):
             # A fresh load: going to the same #hash would not leave an open editor.
             page.goto(f"{UI}/?t={time.time()}#{tab}")
-            page.wait_for_load_state("networkidle")
+            # llama-swap's UI follows its events through a fetch that never
+            # ends (285), so its tab is never idle.
+            page.wait_for_load_state("load" if tab == "llama-swap" else "networkidle")
 
         def publish(edit):
             """A Publish from this UI, as the Config tab sends it: the running

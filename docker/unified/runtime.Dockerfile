@@ -81,7 +81,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
 ENV PATH="/usr/local/bin:${PATH}"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN for i in 1 2 3 4 5; do apt-get -o Acquire::Retries=5 update --error-on=any && break; \
+      [ "$i" -lt 5 ] || exit 1; echo "apt-get update failed, retrying in $((i * 30))s"; sleep $((i * 30)); \
+    done \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     libgomp1 python3 curl ca-certificates \
     libavcodec60 libavformat60 libavutil58 libswresample4 \
     ffmpeg libmp3lame0 \
@@ -98,7 +101,10 @@ FROM ubuntu:24.04 AS runtime-vulkan
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH="/usr/local/bin:${PATH}"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN for i in 1 2 3 4 5; do apt-get -o Acquire::Retries=5 update --error-on=any && break; \
+      [ "$i" -lt 5 ] || exit 1; echo "apt-get update failed, retrying in $((i * 30))s"; sleep $((i * 30)); \
+    done \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     libgomp1 libvulkan1 mesa-vulkan-drivers \
     rocm-smi \
     python3 curl ca-certificates \
@@ -120,9 +126,13 @@ ARG AUDIO_COMMIT_HASH=unknown
 ARG VARIANT
 ARG CUDA_VERSION
 ARG CMAKE_CUDA_ARCHITECTURES=
+ARG IK_CUDA_ARCHITECTURES=
 ARG RUN_UID=0
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN for i in 1 2 3 4 5; do apt-get -o Acquire::Retries=5 update --error-on=any && break; \
+      [ "$i" -lt 5 ] || exit 1; echo "apt-get update failed, retrying in $((i * 30))s"; sleep $((i * 30)); \
+    done \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     python3-numpy python3-sentencepiece python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
@@ -200,13 +210,18 @@ RUN sed -i "s/__BACKEND__/${BACKEND}/" /etc/llama-swap/audiocpp-server.example.j
 RUN echo "llama.cpp: ${LLAMA_COMMIT_HASH}" > /versions.txt && \
     echo "whisper.cpp: ${WHISPER_COMMIT_HASH}" >> /versions.txt && \
     echo "stable-diffusion.cpp: ${SD_COMMIT_HASH}" >> /versions.txt && \
-    echo "ik_llama.cpp: ${IK_LLAMA_COMMIT_HASH}" >> /versions.txt && \
+    if [ -n "${IK_LLAMA_COMMIT_HASH}" ]; then \
+      echo "ik_llama.cpp: ${IK_LLAMA_COMMIT_HASH}" >> /versions.txt; \
+    fi && \
     echo "audio.cpp: ${AUDIO_COMMIT_HASH}" >> /versions.txt && \
     echo "llama-swap: $(cat /tmp/llama-swap-version)" >> /versions.txt && \
     echo "backend: ${VARIANT}" >> /versions.txt && \
     if [ "${BACKEND}" = "cuda" ]; then \
       echo "cuda_version: ${CUDA_VERSION}" >> /versions.txt; \
       echo "cuda_architectures: ${CMAKE_CUDA_ARCHITECTURES}" >> /versions.txt; \
+      if [ -n "${IK_LLAMA_COMMIT_HASH}" ] && [ -n "${IK_CUDA_ARCHITECTURES}" ]; then \
+        echo "ik_llama_cuda_architectures: ${IK_CUDA_ARCHITECTURES}" >> /versions.txt; \
+      fi; \
     fi && \
     echo "build_timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /versions.txt
 

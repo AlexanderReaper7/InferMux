@@ -68,7 +68,7 @@ func TestAReloadWithAModelLoadedDoesNotYield(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestAReloadWithAModelLoadedDoesNotYield(t *testing.T) {
 	logged := &lockedBuffer{}
 	logs := logmon.NewGroup(logged, true, false, false)
 	newServer := func() *server.Server {
-		srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil)
+		srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -129,6 +130,15 @@ func ensureResources(client kubernetes.Interface, cfg *serveConfig) (*ensureResu
 				return nil, err
 			}
 			if !deploymentSpecMatches(dep, want) {
+				// CREATE validates the desired spec and admission policy before
+				// reporting AlreadyExists. Keep the real name so name-based
+				// policies apply, and leave the live backend intact on rejection.
+				preflightCtx, preflightCancel := context.WithTimeout(ctx, apiCallTimeout)
+				_, err = client.AppsV1().Deployments(cfg.Namespace).Create(preflightCtx, want, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+				preflightCancel()
+				if err != nil && !apierrors.IsAlreadyExists(err) {
+					return nil, fmt.Errorf("validating replacement deployment %s: %w", depName, err)
+				}
 				log.Printf("deployment %s/%s exists but spec drifted; replacing (--strict)", cfg.Namespace, depName)
 				if err := client.AppsV1().Deployments(cfg.Namespace).Delete(ctx, depName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 					return nil, fmt.Errorf("deleting drifted deployment %s: %w", depName, err)
@@ -331,10 +341,13 @@ type serveFlags struct {
 	servicePorts         stringList
 	envs                 stringList
 	gpus                 stringList
+	resourceClaims       stringList
 	nodeSel              stringList
 	tols                 stringList
 	volumes              stringList
 	extraLbls            stringList
+	annotations          stringList
+	serviceAccount       string
 	pvcSize              string
 	pvcClass             string
 	pvcMode              string
@@ -344,6 +357,9 @@ type serveFlags struct {
 	poll                 time.Duration
 	noLogs               bool
 	proxyResponseTimeout time.Duration
+
+	podSecurityContext       *corev1.PodSecurityContext
+	containerSecurityContext *corev1.SecurityContext
 }
 
 // toConfig Builds the fully parsed serveConfig from the serve flags, validating every field.
@@ -365,6 +381,10 @@ func (f *serveFlags) toConfig() (*serveConfig, error) {
 		return nil, err
 	}
 	gpus, err := parseGPUs(f.gpus)
+	if err != nil {
+		return nil, err
+	}
+	claims, err := parseResourceClaims(f.resourceClaims)
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +411,18 @@ func (f *serveFlags) toConfig() (*serveConfig, error) {
 	for k := range extra {
 		if k == labelManagedBy || k == labelModel || k == labelDeployment || k == labelAppName {
 			return nil, fmt.Errorf("--label %q is reserved (managed by kubeswap); choose another key", k)
+		}
+	}
+	extraAnn, err := parseAnnotations(f.annotations)
+	if err != nil {
+		return nil, err
+	}
+	// The model-id annotation is set by kubeswap on every object and
+	// drives ownership checks (gc, adoption), so an extra annotation must
+	// not be able to override it. Reject it here, before it is stored.
+	for k := range extraAnn {
+		if k == annotationModelID {
+			return nil, fmt.Errorf("--annotation %q is reserved (managed by kubeswap); choose another key", k)
 		}
 	}
 	requests, err := parseResources(f.requests, "request")
@@ -429,34 +461,40 @@ func (f *serveFlags) toConfig() (*serveConfig, error) {
 		probeTimeout = 1
 	}
 	return &serveConfig{
-		Model:          f.model,
-		Sanitized:      sanitized,
-		DepName:        depName,
-		SvcName:        svcName,
-		Namespace:      f.namespace,
-		Image:          f.image,
-		Args:           nil, // set by the caller from the post "--" args
-		Port:           int32(f.port),
-		HealthPath:     f.healthPath,
-		CheckPath:      checkPath,
-		LivenessPath:   livenessPath,
-		ProbeTimeout:   probeTimeout,
-		StartupTimeout: int64(f.startupTimeout / time.Second),
-		Command:        []string(f.command),
-		Requests:       requests,
-		Limits:         limits,
-		ServicePorts:   servicePorts,
-		Env:            envs,
-		GPUs:           gpus,
-		NodeSel:        nodeSel,
-		Tolerations:    tols,
-		Volumes:        volumes,
-		ExtraLabels:    extra,
-		PVCSize:        f.pvcSize,
-		PVCClass:       f.pvcClass,
-		PVCAccessMode:  f.pvcMode,
-		GraceSeconds:   int64(f.grace / time.Second),
-		Strict:         f.strict,
+		Model:            f.model,
+		Sanitized:        sanitized,
+		DepName:          depName,
+		SvcName:          svcName,
+		Namespace:        f.namespace,
+		Image:            f.image,
+		Args:             nil, // set by the caller from the post "--" args
+		Port:             int32(f.port),
+		HealthPath:       f.healthPath,
+		CheckPath:        checkPath,
+		LivenessPath:     livenessPath,
+		ProbeTimeout:     probeTimeout,
+		StartupTimeout:   int64(f.startupTimeout / time.Second),
+		Command:          []string(f.command),
+		Requests:         requests,
+		Limits:           limits,
+		ServicePorts:     servicePorts,
+		Env:              envs,
+		GPUs:             gpus,
+		ResourceClaims:   claims,
+		NodeSel:          nodeSel,
+		Tolerations:      tols,
+		Volumes:          volumes,
+		ExtraLabels:      extra,
+		ExtraAnnotations: extraAnn,
+		ServiceAccount:   f.serviceAccount,
+		PVCSize:          f.pvcSize,
+		PVCClass:         f.pvcClass,
+		PVCAccessMode:    f.pvcMode,
+		GraceSeconds:     int64(f.grace / time.Second),
+		Strict:           f.strict,
+
+		PodSecurityContext:       f.podSecurityContext.DeepCopy(),
+		ContainerSecurityContext: f.containerSecurityContext.DeepCopy(),
 	}, nil
 }
 
@@ -478,10 +516,29 @@ func addServeFlags(fs *flag.FlagSet, f *serveFlags) {
 	fs.Var(&f.servicePorts, "service-port", "additional service port name:port (repeatable)")
 	fs.Var(&f.envs, "env", "container env var K=V (repeatable)")
 	fs.Var(&f.gpus, "gpu", "GPU resource to request, resource=count (e.g. amd.com/gpu=1, nvidia.com/gpu=1)")
+	fs.Var(&f.resourceClaims, "resource-claim", "existing DRA ResourceClaim to attach, name=claim (repeatable)")
 	fs.Var(&f.nodeSel, "node-selector", "node selector K=V (repeatable)")
 	fs.Var(&f.tols, "toleration", "toleration key:operator:value:effect (repeatable)")
-	fs.Var(&f.volumes, "volume", "volume pvc|emptydir|hostpath:name:path[:ro] (repeatable)")
+	fs.Var(&f.volumes, "volume", "volume kind:name:path[:ro]; emptydir also accepts :size=quantity and :medium=Memory (repeatable)")
 	fs.Var(&f.extraLbls, "label", "extra pod label K=V (repeatable)")
+	fs.Var(&f.annotations, "annotation", "extra pod annotation K=V (repeatable; the value may contain '=')")
+	fs.StringVar(&f.serviceAccount, "service-account", "", "service account for the backend pod (default: the namespace's default)")
+	fs.Func("pod-security-context", "pod securityContext as a Kubernetes JSON object", func(value string) error {
+		var context corev1.PodSecurityContext
+		if err := parseSecurityContext(value, &context); err != nil {
+			return err
+		}
+		f.podSecurityContext = &context
+		return nil
+	})
+	fs.Func("container-security-context", "backend container securityContext as a Kubernetes JSON object", func(value string) error {
+		var context corev1.SecurityContext
+		if err := parseSecurityContext(value, &context); err != nil {
+			return err
+		}
+		f.containerSecurityContext = &context
+		return nil
+	})
 	fs.StringVar(&f.pvcSize, "pvc-size", "1Gi", "size used when kubeswap must create a missing PVC")
 	fs.StringVar(&f.pvcClass, "pvc-class", "", "storage class for created PVCs (default: cluster default)")
 	fs.StringVar(&f.pvcMode, "pvc-access-mode", "rwo", "access mode for created PVCs: rwo or rwx")
@@ -505,6 +562,13 @@ func (f *serveFlags) validateServeFlags() error {
 	}
 	if f.port < 1 || f.port > 65535 {
 		return fmt.Errorf("invalid --port %d (want 1-65535)", f.port)
+	}
+	if f.serviceAccount != "" {
+		// The API server's own object-name rule (DNS-1123 subdomain):
+		// a bad name must fail at flag parse, not at Deployment creation.
+		if errs := kvalidation.IsDNS1123Subdomain(f.serviceAccount); len(errs) > 0 {
+			return fmt.Errorf("invalid --service-account %q: %v", f.serviceAccount, errs)
+		}
 	}
 	return nil
 }

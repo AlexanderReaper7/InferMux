@@ -235,6 +235,35 @@ models:
     ttl: 30m
 ```
 
+#### GPU (Dynamic Resource Allocation, existing `ResourceClaim`)
+
+On a cluster where the GPU driver publishes devices through DRA (e.g. the
+NVIDIA DRA driver) instead of a device plugin, there is no `nvidia.com/gpu`
+resource to request. Create a `ResourceClaim` in the namespace and attach it
+with `--resource-claim`; the scheduler places the pod on the node holding
+the allocated device. Pods that reference the same claim share its device.
+
+```yaml
+models:
+  qwen25:
+    proxy: 127.0.0.1:${PORT}
+    cmd: |
+      kubeswap serve
+      --listen 127.0.0.1:${PORT}
+      --model qwen25
+      --namespace llama-swap
+      --image ghcr.io/mostlygeek/llama-swap:unified-cuda13
+      --command llama-server
+      --resource-claim gpu=single-gpu
+      --volume pvc:llama-swap-models:/models:ro
+      --
+      -hf bartowski/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M
+      --port 8080
+      --ctx-size 4096
+    cmdStop: kubeswap delete --model qwen25 --namespace llama-swap
+    ttl: 30m
+```
+
 #### CPU (no `--gpu`, no node selector; lavapipe Vulkan works)
 
 ```yaml
@@ -459,16 +488,27 @@ literal text.
 
 - `pvc:llama-swap-models:/models:ro` — existing or auto-created PVC
 - `emptydir:slots:/slots` — per-pod scratch (KV slot state)
+- `emptydir:tmp:/tmp:size=128Mi` — scratch with a positive Kubernetes size limit
+- `emptydir:shm:/dev/shm:medium=Memory:size=8Gi` — memory-backed shared scratch
 - `hostpath:/data/models:/models:ro` — path on the scheduled node.
   Hostpath volumes escape the namespace boundary (the pod reads and,
   without `:ro`, writes that part of the node), so kubeswap logs a
   warning when one is used.
+- `nfs:nas.lan/export/models:/models:ro` — NFS export mounted directly
+  (`server/export`), with no PersistentVolume or PVC to create.
 
 PVCs that already exist are adopted as-is (a shared model cache is typically
 pre-created once, RWX, by the operator); missing ones are created with
 `--pvc-size` (default `1Gi`), `--pvc-class` (default: cluster default) and
 `--pvc-access-mode` (`rwo` or `rwx`). `delete --delete-volumes` only removes
 PVCs kubeswap created itself (labeled); pre-created claims survive.
+
+For `emptydir`, append `:size=<quantity>` and/or `:medium=Memory` in either
+order, optionally with `:ro`. Each option may appear once. Omitted options use
+the node's default storage medium and no explicit size limit. A disk-backed
+limit is enforced by kubelet eviction, not a synchronous write quota;
+memory-backed files count toward the writing container's memory limit.
+With `--strict`, changing the medium or size replaces the backend Deployment.
 
 ### Head-end in a cluster vs on the host
 
@@ -516,6 +556,40 @@ terminating, and creating against that window would lose the name
 entirely (no replacement, and the next poll would shut the wrapper
 down).
 
+Before deleting a drifted Deployment, `--strict` dry-runs creation of the
+desired replacement under the same namespace and name. Kubernetes validates
+the spec and admission policy; a rejected or unavailable preflight leaves
+the existing backend intact. It uses the existing `create` permission and
+does not persist the dry-run object. Admission sees the old Deployment too:
+a full Deployment count quota can reject this check even if deletion would
+free capacity. A successful check does not make delete/create atomic; the
+API or admission policy can still change before the replacement is created.
+
+### Backend security contexts
+
+`serve` and `start` accept Kubernetes JSON objects for the backend pod's
+`securityContext` and the `server` container's `securityContext`:
+
+```bash
+kubeswap start --model example --image <backend image> \
+  --pod-security-context '{"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true,"fsGroup":1000,"supplementalGroups":[44,109],"seccompProfile":{"type":"RuntimeDefault"}}' \
+  --container-security-context '{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}}' \
+  --volume emptydir:tmp:/tmp
+```
+
+Use the image's supported UID/GID and the node's device groups; the numbers
+above are examples. A read-only root filesystem needs writable mounts for
+the engine's temporary files and caches. These flags affect backend pods;
+the head-end's security context is configured separately in the Helm chart.
+
+Unknown fields, wrong JSON types, `null`, and trailing JSON are rejected
+while parsing flags. Kubernetes validates field values and admission policy
+when creating the Deployment or Pod. Omitting either flag leaves that
+context unset. With `--strict`, each supplied context is compared in full
+(`{}` requests an empty context); omitted contexts are ignored so existing
+admission-injected settings remain adoptable. Supplied contexts must agree
+with mutating admission to avoid repeated strict replacements.
+
 ### Flag reference
 
 `serve` (global `--namespace` default `llama-swap`, `--kubeconfig` default:
@@ -534,6 +608,7 @@ in-cluster config else standard kubeconfig rules):
 | `--probe-timeout` | `5s` | readiness/liveness probe request timeout |
 | `--startup-timeout` | `10m` | model loading time the **startup probe** tolerates before the pod restarts; it also gates readiness/liveness until the backend answers once (llama-swap's global `healthCheckTimeout` should be at least this long) |
 | `--gpu` | — | GPU resource, e.g. `amd.com/gpu=1` (sets requests **and** limits — GPUs are exclusive) |
+| `--resource-claim` | — | attach an existing DRA ResourceClaim `name=claim` to the pod and the container, e.g. `gpu=my-gpu-claim` (repeatable; `name` is a DNS-1123 label, unique per pod) |
 | `--request` | — | resource request `name=quantity`, e.g. `cpu=2`, `memory=4Gi` (repeatable; overrides `--gpu` for the same key) |
 | `--limit` | — | resource limit `name=quantity`, e.g. `cpu=4` (repeatable; overrides `--gpu` for the same key) |
 | `--service-port` | — | extra Service port `name:port` (repeatable; e.g. expose backend metrics) |
@@ -541,7 +616,11 @@ in-cluster config else standard kubeconfig rules):
 | `--node-selector` | — | `key=value`, repeatable |
 | `--toleration` | — | `key:operator:value:effect` (operator Equal or Exists, default Equal; effect NoSchedule/PreferNoSchedule/NoExecute or empty for any effect; value must be empty with Exists; key must not be empty with Equal), repeatable |
 | `--label` | — | extra pod label `K=V`, repeatable; `llama-swap.io/managed-by`, `llama-swap.io/model`, `llama-swap.io/deployment` and `app.kubernetes.io/name` are reserved |
-| `--volume` | — | `pvc:name:path[:ro]`, `emptydir:name:path[:ro]` or `hostpath:nodePath:mountPath[:ro]`, repeatable |
+| `--annotation` | — | extra pod annotation `K=V`, repeatable; the value may contain `=`; `llama-swap.io/model-id` is reserved; keys in the `kubernetes.io`/`k8s.io` domains are ignored by `--strict` (reserved for Kubernetes, e.g. the rollout controller's `deployment.kubernetes.io/revision`) |
+| `--service-account` | namespace default | service account for the backend pod |
+| `--pod-security-context` | unset | backend pod `securityContext` as a Kubernetes JSON object |
+| `--container-security-context` | unset | backend `server` container `securityContext` as a Kubernetes JSON object |
+| `--volume` | — | `kind:name:path[:ro]`; kinds: `pvc`, `emptydir`, `hostpath`, `nfs`. `emptydir` also accepts `:size=<positive quantity>` and `:medium=Memory`; repeatable |
 | `--pvc-size` | `1Gi` | size for PVCs kubeswap must create |
 | `--pvc-class` | cluster default | StorageClass for created PVCs |
 | `--pvc-access-mode` | `rwo` | `rwo` or `rwx` for created PVCs |
@@ -621,3 +700,5 @@ error during a watch is printed and the watch continues.
 `kubeswap` is part of the llama-swap project and documented here in that
 context; it does work standalone against any HTTP server container
 (kubeconfig + the `--listen` port), should anyone want that.
+
+See also the knowledge base article `docs/kb/guides/tools/kubeswap.md`.

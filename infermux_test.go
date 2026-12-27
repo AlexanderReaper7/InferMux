@@ -42,13 +42,13 @@ func TestStopEndsTheWardensGoroutines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	logs := logmon.NewGroup(io.Discard, true, true, true)
-	srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil)
+	srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,13 +136,13 @@ func TestACutRequestIsRecordedWithTheStatusItGot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := sqlite.New("")
+	st, err := sqlite.New("", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	logs := logmon.NewGroup(io.Discard, true, true, true)
-	srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil)
+	srv, err := server.New(cfg, logs, nil, st, server.BuildInfo{}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
