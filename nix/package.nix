@@ -53,7 +53,7 @@ let
     pname = "infermux-webui";
     inherit version src;
     sourceRoot = "${src.name}/webui";
-    npmDepsHash = "sha256-7XHIRNtcyjQClyco5WcQAqP2Y9I0kFNP2fegjKsiFwk=";
+    npmDepsHash = "sha256-Aeoz4ejVtfjU/d+P8ZY5oKq3MOYzhyEg/6vu81zabPI=";
     # The editor's completion and the add-model commands (webui/test).
     doCheck = true;
     nativeCheckInputs = [ bun ];
