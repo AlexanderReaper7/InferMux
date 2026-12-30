@@ -54,7 +54,7 @@
     // Sent to every page following this host, whichever one asked.
     on("wiped", (w: { through: number }) => {
       for (const e of entries) {
-        if (e.id <= w.through) Object.assign(e, { request: "", response: "", wiped: true });
+        if (e.id <= w.through) Object.assign(e, { request: "", response: "", samples: [], wiped: true });
       }
     });
     on("end", (x: { id: number; status: number; duration_ms: number; response_bytes: number; response_truncated?: boolean }) => {
@@ -115,6 +115,11 @@
     if (n < 1000) return `${n} B`;
     if (n < 1e6) return `${(n / 1e3).toFixed(1)} kB`;
     return `${(n / 1e6).toFixed(1)} MB`;
+  }
+
+  // An inline sample is a megabyte of base64; raw shows it.
+  function short(_: string, v: unknown) {
+    return typeof v === "string" && v.length > 10_000 ? `(${v.length} characters)` : v;
   }
 
   function status(e: LiveEntry) {
@@ -212,9 +217,22 @@
                 <div class="text-sm break-words whitespace-pre-wrap text-neutral-200">{m.text}</div>
               </div>
             {/each}
+            {#each current.samples ?? [] as sample, n}
+              <div class="mb-3">
+                <div class="label">{sample.label}</div>
+                {#if sample.text}
+                  <div class="mb-1 text-sm break-words whitespace-pre-wrap text-neutral-400">{sample.text}</div>
+                {/if}
+                {#if sample.error}
+                  <div class="text-sm text-neutral-500">Not kept: {sample.error}</div>
+                {:else}
+                  {#key current.id}<Audio src={`/daemon/warden/live/${current.id}/sample/${n}`} />{/key}
+                {/if}
+              </div>
+            {/each}
             <details class="mt-2 text-sm">
               <summary class="cursor-pointer text-neutral-500">parameters</summary>
-              <pre class="mt-1 break-words whitespace-pre-wrap text-neutral-400">{JSON.stringify(asked.rest, null, 2)}</pre>
+              <pre class="mt-1 break-words whitespace-pre-wrap text-neutral-400">{JSON.stringify(asked.rest, short, 2)}</pre>
             </details>
           {/if}
         </div>

@@ -176,8 +176,9 @@ func wav(pcm []byte, rate int) []byte {
 	return append(b, pcm...)
 }
 
-// clip is the audio held for one side of a request, "request" or "response".
-func (b *Board) clip(id uint64, side string) (clip, bool) {
+// clip is the audio held of a request: its "request" or "response" body, or
+// with side "" its sample n.
+func (b *Board) clip(id uint64, side string, n int) clip {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, list := range [][]*Entry{b.finished, b.running} {
@@ -185,33 +186,43 @@ func (b *Board) clip(id uint64, side string) (clip, bool) {
 			if e.ID != id {
 				continue
 			}
-			c := e.asked
-			if side == "response" {
-				c = e.answered
-				if c != nil && c.events {
-					// Kept as the reply's text, which the page can show raw.
-					return clip{data: []byte(e.reply.String()), rate: c.rate, events: true}, true
+			var c *clip
+			switch side {
+			case "":
+				if n >= 0 && n < len(e.Samples) {
+					c = e.Samples[n].audio
 				}
-			} else if side != "request" {
-				c = nil
+			case "request":
+				c = e.asked
+			case "response":
+				c = e.answered
 			}
 			if c == nil {
-				return clip{}, false
+				return clip{}
 			}
-			return *c, true
+			held := *c
+			if held.events {
+				// Kept as the reply's text, which the page can show raw.
+				held.data = []byte(e.reply.String())
+			}
+			return held
 		}
 	}
-	return clip{}, false
+	return clip{}
 }
 
 // AudioHandler answers GET /warden/live/{id}/{side} with that body's audio,
-// by ranges, so a player can seek. 404 is for a body that was no audio, was
-// wiped, or has left the board.
+// and /warden/live/{id}/sample/{n} with a sample's, by ranges, so a player
+// can seek. 404 is for a body that was no audio, was wiped, or has left the
+// board.
 func AudioHandler(b *Board) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
-		c, _ := b.clip(id, r.PathValue("side"))
-		data, contentType := c.playable()
+		n, err := strconv.Atoi(r.PathValue("n"))
+		if err != nil {
+			n = -1
+		}
+		data, contentType := b.clip(id, r.PathValue("side"), n).playable()
 		if len(data) == 0 {
 			http.Error(rw, "no audio held for this request", http.StatusNotFound)
 			return

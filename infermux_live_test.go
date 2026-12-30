@@ -252,6 +252,12 @@ func TestLiveAudioIsClosedToAKeyWithAnAllowList(t *testing.T) {
 		if held := rec.Body.String() == "OggS private speech"; rec.Code != want || held != (want == 200) {
 			t.Errorf("%q: answered %d %q, want %d", key, rec.Code, rec.Body, want)
 		}
+		if want == 200 {
+			want = 404 // the upload has no samples
+		}
+		if rec, _ := g.send(key, ask("GET", "/warden/live/1/sample/0", "", "")); rec.Code != want {
+			t.Errorf("%q: a sample answered %d, want %d", key, rec.Code, want)
+		}
 	}
 }
 

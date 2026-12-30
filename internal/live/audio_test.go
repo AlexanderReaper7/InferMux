@@ -3,13 +3,17 @@ package live
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -57,6 +61,7 @@ func send(t *testing.T, b *Board, path, requestType string, body []byte, replyTy
 func play(b *Board, id uint64, side, byteRange string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
 	mux.Handle("GET /warden/live/{id}/{side}", AudioHandler(b))
+	mux.Handle("GET /warden/live/{id}/sample/{n}", AudioHandler(b))
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/warden/live/%d/%s", id, side), nil)
 	if byteRange != "" {
 		req.Header.Set("Range", byteRange)
@@ -182,5 +187,96 @@ func TestLive_AWAVHeaderNamesItsPCM(t *testing.T) {
 	// The odd byte is half a sample.
 	if got := string(wav([]byte("abcde"), 44100)); got != want {
 		t.Fatalf("%q, want %q", got, want)
+	}
+}
+
+func TestLive_ASpeechRequestsSamplesPlay(t *testing.T) {
+	dir := t.TempDir()
+	sample, take := wav(bytes.Repeat([]byte{1, 0}, 500), 48000), wav(bytes.Repeat([]byte{2, 0}, 300), 44100)
+	file := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	b := board()
+	ask := func(path string, body map[string]any) Entry {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return send(t, b, path, "application/json", raw, "audio/ogg", []byte("OggS"))
+	}
+	ava, secret, pipe := file("ava.wav", sample), file("secret.wav", []byte("a key, not a voice")), filepath.Join(dir, "pipe.wav")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Audio in the pipe is for whoever reads it, and reading it would wait.
+	writer, err := os.OpenFile(pipe, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	writer.Write(sample)
+	inline := base64.StdEncoding.EncodeToString(sample)
+
+	// As the client voice-data asks (2026-12-31): the voice inline, and the
+	// take before in a file it deletes once it has the reply.
+	before := file("before.wav", take)
+	takes, _ := json.Marshal([]any{"text alone", map[string]string{"text": "I told them.", "audio_path": before}})
+	e := ask("/v1/audio/speech", map[string]any{"voice_ref": map[string]string{"type": "base64", "data": inline}, "reference_text": "Another day.",
+		"options": map[string]string{"text_chunk_size": "600", "previous_takes": string(takes)}})
+	if err := os.Remove(before); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.Samples) != 2 || e.Samples[0].Text != "Another day." || e.Samples[1].Text != "I told them." {
+		t.Fatalf("samples %+v", e.Samples)
+	}
+	for n, want := range [][]byte{sample, take} {
+		if rec := play(b, e.ID, fmt.Sprintf("sample/%d", n), ""); rec.Code != 200 || rec.Header().Get("Content-Type") != "audio/wav" || !bytes.Equal(rec.Body.Bytes(), want) {
+			t.Errorf("sample %d: %d %v, %d bytes, want %d", n, rec.Code, rec.Header(), rec.Body.Len(), len(want))
+		}
+	}
+	for _, side := range []string{"sample/2", "sample/-1", "sample/x", "request"} {
+		if rec := play(b, e.ID, side, ""); rec.Code != 404 {
+			t.Errorf("%s: %d, want 404", side, rec.Code)
+		}
+	}
+	b.Wipe()
+	if held := b.Snapshot()[0]; held.Samples != nil || play(b, e.ID, "sample/0", "").Code != 404 {
+		t.Errorf("after a wipe: %+v", held.Samples)
+	}
+
+	for name, ref := range map[string]any{"a path": map[string]string{"type": "path", "path": ava}, "a plain path": ava} {
+		e := ask("/v1/audio/speech", map[string]any{"voice_ref": ref, "options": "not an object"})
+		if rec := play(b, e.ID, "sample/0", ""); !bytes.Equal(rec.Body.Bytes(), sample) {
+			t.Errorf("%s: %d, %d bytes", name, rec.Code, rec.Body.Len())
+		}
+	}
+	for name, ref := range map[string]any{
+		"a file that is no audio": secret,
+		"base64 that is no audio": map[string]string{"type": "base64", "data": "aGVsbG8="},
+		"a directory":             dir,
+		"a pipe":                  pipe,
+		"no such file":            dir + "/none.wav",
+		"a relative path":         "ava.wav",
+	} {
+		e := ask("/v1/audio/speech", map[string]any{"voice_ref": ref})
+		if len(e.Samples) != 1 || e.Samples[0].Error == "" || strings.Contains(e.Samples[0].Error, "a key") || play(b, e.ID, "sample/0", "").Code != 404 {
+			t.Errorf("%s: %+v, want an error and nothing to play", name, e.Samples)
+		}
+	}
+	if e := ask("/v1/chat/completions", map[string]any{"voice_ref": ava}); e.Samples != nil {
+		t.Errorf("a chat: %+v", e.Samples)
+	}
+	b.Limit = 2000 // more than the request's own text
+	long := file("long.wav", wav(make([]byte, 3000), 48000))
+	if e := ask("/v1/audio/speech", map[string]any{"voice_ref": long}); play(b, e.ID, "sample/0", "").Body.Len() != 2000 {
+		t.Error("a sample past the limit is not cut")
+	}
+	takes, _ = json.Marshal([]any{map[string]string{"audio_path": long}, map[string]string{"audio_path": long}})
+	if e := ask("/v1/audio/speech", map[string]any{"options": map[string]string{"previous_takes": string(takes)}}); len(e.Samples) != 2 || e.Samples[0].Error != "" || e.Samples[1].Error == "" {
+		t.Errorf("two samples past the limit together: %+v", e.Samples)
 	}
 }

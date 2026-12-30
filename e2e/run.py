@@ -10,6 +10,7 @@ keep its own verdict at resume. The Config tab's editor is config.py's.
 See CLAUDE.md for the command. Exits 1 if any check failed.
 """
 
+import base64
 import hashlib
 import io
 import json
@@ -83,17 +84,22 @@ def live_snapshot():
                 return json.loads(line[6:])
 
 
-def upload(model, seconds):
-    """A transcription of that much silence, 16 kHz mono, as Dikt sends one."""
+def silence(seconds):
+    """That much of it, as a 16 kHz mono WAV."""
     wav = io.BytesIO()
     with wave.open(wav, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
         w.writeframes(bytes(2 * 16000 * seconds))
+    return wav.getvalue()
+
+
+def upload(model, seconds):
+    """A transcription of that much silence, as Dikt sends one."""
     body = (f'--x\r\nContent-Disposition: form-data; name="model"\r\n\r\n{model}\r\n'
             '--x\r\nContent-Disposition: form-data; name="file"; filename="recording.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode()
-    req = urllib.request.Request(DAEMON + "/v1/audio/transcriptions", data=body + wav.getvalue() + b"\r\n--x--\r\n", method="POST",
+    req = urllib.request.Request(DAEMON + "/v1/audio/transcriptions", data=body + silence(seconds) + b"\r\n--x--\r\n", method="POST",
                                  headers={"Authorization": "Bearer my-key", "Content-Type": "multipart/form-data; boundary=x"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.status
@@ -439,14 +445,26 @@ def run(cfg, signed, off):
             return wait_for(lambda: player.evaluate(
                 "a => a.readyState >= 1 && (a.currentTime = a.duration / 2, a.currentTime > 0) && a.duration"), 5)
 
-        request_pane = page.locator("section", has_text="Request ·").last
+        # Each pane alone: the section around them holds the other's players too.
+        request_pane, reply_pane = (page.locator("div.card", has_text=t).last for t in ("Request ·", "Reply ·"))
         check("an upload with a WAV is transcribed", upload("alpha", 3) == 200)
         check("the active tab plays the upload", abs((seconds(request_pane.locator("audio")) or 0) - 3) < 0.05, request_pane.inner_text())
         check("and shows its transcript", visible(reply_pane.get_by_text("heard "), 5), reply_pane.inner_text())
         shot("active-upload")
-        status, _ = http("POST", DAEMON + "/v1/audio/speech", {"model": "alpha", "input": "Hello.", "response_format": "pcm", "stream_format": "sse"})
+        # As the client voice-data asks: a voice inline, and an earlier take in a
+        # file that is gone once the reply is here.
+        take = OUT / "take.wav"
+        take.write_bytes(silence(5))
+        status, _ = http("POST", DAEMON + "/v1/audio/speech", {
+            "model": "alpha", "input": "Hello.", "response_format": "pcm", "stream_format": "sse", "reference_text": "Another day.",
+            "voice_ref": {"type": "base64", "data": base64.b64encode(silence(4)).decode()},
+            "options": {"previous_takes": json.dumps([{"text": "I told them.", "audio_path": str(take)}])}})
+        take.unlink()
         check("the active tab plays speech streamed as PCM events",
               status == 200 and abs((seconds(reply_pane.locator("audio")) or 0) - 2) < 0.05, f"{status} {reply_pane.inner_text()[:300]}")
+        samples = request_pane.locator("audio")
+        check("and the voice it clones and the take it goes on from",
+              samples.count() == 2 and abs((seconds(samples.first) or 0) - 4) < 0.05 and abs((seconds(samples.last) or 0) - 5) < 0.05, request_pane.inner_text())
         shot("active-speech")
         spoken = live_snapshot()[-1]["id"]
         page.get_by_role("button", name="Clear content").click()

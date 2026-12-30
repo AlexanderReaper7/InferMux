@@ -317,6 +317,7 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	}}
 	w.Handle("GET /warden/live", warden.Unrestricted(live.Handler(board)))
 	w.Handle("GET /warden/live/{id}/{side}", warden.Unrestricted(live.AudioHandler(board)))
+	w.Handle("GET /warden/live/{id}/sample/{n}", warden.Unrestricted(live.AudioHandler(board)))
 	// Wipe is every body this host holds in memory: the board's and
 	// llama-swap's captures. The stats and the activity log hold none.
 	w.Handle("POST /warden/live/wipe", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {

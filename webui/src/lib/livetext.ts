@@ -16,6 +16,8 @@ export interface LiveEntry {
   request_kept: boolean;
   // The body is audio, or an upload with some, played from /warden/live/{id}/request.
   request_audio?: boolean;
+  // The audio a speech request goes by, played from /warden/live/{id}/sample/{n}.
+  samples?: { label: string; text?: string; error?: string }[];
   status: number;
   response_type: string;
   response: string;

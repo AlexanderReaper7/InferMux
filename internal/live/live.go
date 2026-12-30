@@ -37,13 +37,15 @@ type Entry struct {
 	Request     string `json:"request"`
 	// RequestBytes is the body's Content-Length, -1 when the client sent
 	// none and the body was not read.
-	RequestBytes     int64  `json:"request_bytes"`
-	RequestTruncated bool   `json:"request_truncated,omitempty"`
-	RequestKept      bool   `json:"request_kept"`
-	RequestAudio     bool   `json:"request_audio,omitempty"`
-	Status           int    `json:"status"`
-	ResponseType     string `json:"response_type"`
-	Response         string `json:"response"`
+	RequestBytes     int64 `json:"request_bytes"`
+	RequestTruncated bool  `json:"request_truncated,omitempty"`
+	RequestKept      bool  `json:"request_kept"`
+	RequestAudio     bool  `json:"request_audio,omitempty"`
+	// Samples is the audio a speech request goes by.
+	Samples      []Sample `json:"samples,omitempty"`
+	Status       int      `json:"status"`
+	ResponseType string   `json:"response_type"`
+	Response     string   `json:"response"`
 	// ResponseBytes counts every byte written, kept or not.
 	ResponseBytes     int64   `json:"response_bytes"`
 	ResponseTruncated bool    `json:"response_truncated,omitempty"`
@@ -288,7 +290,7 @@ func (b *Board) Wipe() int {
 	for _, list := range [][]*Entry{b.finished, b.running} {
 		for _, e := range list {
 			e.Request, e.tail, e.Wiped = "", nil, true
-			e.asked, e.answered = nil, nil
+			e.asked, e.answered, e.Samples = nil, nil, nil
 			e.reply.Reset()
 			n++
 		}
@@ -373,6 +375,7 @@ func (b *Board) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		e.Model = model
+		e.Samples = samples(e.Path, e.Request, b.limit())
 		if b.Client != nil {
 			e.Client = b.Client(r)
 		}
