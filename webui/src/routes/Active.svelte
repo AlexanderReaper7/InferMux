@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from "../lib/api";
+  import Audio from "../lib/Audio.svelte";
   import { prompt, reply, type LiveEntry } from "../lib/livetext";
 
   // This host's running requests and its last finished ones, followed as
@@ -33,12 +34,14 @@
       connected = true;
     });
     on("start", (e: LiveEntry) => {
-      entries.push(e);
+      // A restarted daemon counts from 1 again: its request takes the place of
+      // the one the page kept under that ID, whose audio is gone.
+      entries = [...entries.filter((x) => x.id !== e.id), e];
       if (follow) selected = e.id;
     });
-    on("head", (h: { id: number; status: number; response_type: string; response_kept: boolean }) => {
+    on("head", (h: { id: number; status: number; response_type: string; response_kept: boolean; response_audio?: boolean }) => {
       const e = find(h.id);
-      if (e) Object.assign(e, { status: h.status, response_type: h.response_type, response_kept: h.response_kept });
+      if (e) Object.assign(e, h);
     });
     on("chunk", (c: { id: number; text: string }) => {
       const e = find(c.id);
@@ -136,7 +139,7 @@
 
 <p class="mb-4 text-sm text-neutral-500">
   This host's requests for its models while they run: the request as it arrived and the reply as the model writes it.
-  The last finished ones stay listed. Bodies over 4 MB are cut, and audio, images and uploads are listed by size only.
+  The last finished ones stay listed. Audio plays here, a reply's once it has ended. Bodies over 4 MB are cut, and images and other uploads are listed by size only.
 </p>
 
 <div class="grid gap-4 lg:grid-cols-[minmax(0,32rem)_minmax(0,1fr)]">
@@ -196,6 +199,8 @@
           </h2>
           {#if current.wiped}
             <div class="text-sm text-neutral-500">Cleared.</div>
+          {:else if current.request_audio}
+            {#key current.id}<Audio src={`/daemon/warden/live/${current.id}/request`} />{/key}
           {:else if !current.request_kept}
             <div class="text-sm text-neutral-500">{current.request_type || "a body"} that is not text, not kept.</div>
           {:else if raw || !asked}
@@ -229,6 +234,12 @@
             <div class="text-sm text-neutral-500">Cleared{current.done ? "" : "; the rest of the reply is not kept"}.</div>
           {:else if !current.status && !current.done}
             <div class="text-sm text-neutral-500">Waiting for the model: a load, a swap or the queue.</div>
+          {:else if current.response_audio && !(raw && current.response_kept)}
+            {#if current.done}
+              {#key current.id}<Audio src={`/daemon/warden/live/${current.id}/response`} />{/key}
+            {:else}
+              <div class="text-sm text-neutral-500">Audio, to play once it has ended.</div>
+            {/if}
           {:else if !current.response_kept}
             <div class="text-sm text-neutral-500">{current.response_type || "a body"} that is not text, not kept.</div>
           {:else if raw || !answered?.parsed}

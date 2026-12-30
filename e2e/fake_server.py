@@ -6,9 +6,12 @@ X ...`) and checks /health. A chat completion streams `max_tokens` chunks,
 while a reply is still being written, and ends with llama-server's `timings`.
 Like llama-server's continue_final_message, a prefilled assistant message of
 k words is continued from `wk `, which is what a job (0023) sends after a
-pause. It never touches the GPU.
+pause. A transcription answers with the upload's size, and speech is two
+seconds of silence at 24 kHz, PCM in server-sent events as audio.cpp streams
+it. It never touches the GPU.
 """
 
+import base64
 import json
 import os
 import sys
@@ -59,8 +62,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/v1/audio/transcriptions":
+            self.send_json(200, {"text": f"heard {len(raw)} bytes"})
+            return
+        if self.path == "/v1/audio/speech":
+            half = base64.b64encode(bytes(2 * 24000)).decode()
+            events = [{"type": "speech.audio.delta", "audio": half}] * 2 + [{"type": "speech.audio.done"}]
+            reply = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            return
+        body = json.loads(raw or b"{}")
         n = int(body.get("max_tokens", 5))
         if not body.get("stream"):
             time.sleep(DELAY * n)

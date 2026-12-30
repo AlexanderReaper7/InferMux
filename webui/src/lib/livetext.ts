@@ -14,12 +14,15 @@ export interface LiveEntry {
   request_bytes: number;
   request_truncated?: boolean;
   request_kept: boolean;
+  // The body is audio, or an upload with some, played from /warden/live/{id}/request.
+  request_audio?: boolean;
   status: number;
   response_type: string;
   response: string;
   response_bytes: number;
   response_truncated?: boolean;
   response_kept: boolean;
+  response_audio?: boolean;
   done: boolean;
   duration_ms?: number;
   // The bodies were cleared; the sizes, times and status stay.

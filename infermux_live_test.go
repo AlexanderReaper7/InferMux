@@ -239,6 +239,22 @@ func TestLiveIsClosedToAKeyWithAnAllowList(t *testing.T) {
 	}
 }
 
+// The audio of a request is as closed as the feed that lists it.
+func TestLiveAudioIsClosedToAKeyWithAnAllowList(t *testing.T) {
+	g := newFrontRig(t)
+	upload := "--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother\r\n" +
+		"--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.ogg\"\r\n\r\nOggS private speech\r\n--x--\r\n"
+	if rec, _ := g.send("me", ask("POST", "/v1/audio/transcriptions", "multipart/form-data; boundary=x", upload)); rec.Code != 200 {
+		t.Fatalf("the upload answered %d %s", rec.Code, rec.Body)
+	}
+	for key, want := range map[string]int{"": 401, "may-chat": 403, "me": 200, "nightly": 200} {
+		rec, _ := g.send(key, ask("GET", "/warden/live/1/request", "", ""))
+		if held := rec.Body.String() == "OggS private speech"; rec.Code != want || held != (want == 200) {
+			t.Errorf("%q: answered %d %q, want %d", key, rec.Code, rec.Body, want)
+		}
+	}
+}
+
 // llama-swap's captures hold the same bodies once a request has ended, so the
 // same keys may read them, and every other path of its API still answers a key
 // with an allow list.

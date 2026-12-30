@@ -311,8 +311,12 @@ func startWarden(path, configPath, configDir string, httpServer *http.Server, ac
 	recorder := &stats.Recorder{Capacity: 500, Model: servedHere, Client: warden.Client}
 	// It shows what every client sends, so a key with an allow list may not
 	// read it (0031).
-	board := &live.Board{Keep: 20, Model: servedHere, Client: warden.Client}
+	board := &live.Board{Keep: 20, Model: servedHere, Client: warden.Client, Rate: func(model string) int {
+		rate, _ := speeches.Model(strings.TrimPrefix(model, cfg.Host+"/"))
+		return rate
+	}}
 	w.Handle("GET /warden/live", warden.Unrestricted(live.Handler(board)))
+	w.Handle("GET /warden/live/{id}/{side}", warden.Unrestricted(live.AudioHandler(board)))
 	// Wipe is every body this host holds in memory: the board's and
 	// llama-swap's captures. The stats and the activity log hold none.
 	w.Handle("POST /warden/live/wipe", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {

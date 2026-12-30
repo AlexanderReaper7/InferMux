@@ -23,8 +23,9 @@ import (
 	"unicode/utf8"
 )
 
-// Entry is one request, as kept. A body that is not text, such as audio or
-// a multipart upload, is not kept; its type and size are.
+// Entry is one request, as kept. Audio, an upload's included, is kept beside
+// the text and served by AudioHandler. Of any other body that is not text,
+// such as an image, only the type and size are kept.
 type Entry struct {
 	ID     uint64    `json:"id"`
 	Time   time.Time `json:"time"`
@@ -39,6 +40,7 @@ type Entry struct {
 	RequestBytes     int64  `json:"request_bytes"`
 	RequestTruncated bool   `json:"request_truncated,omitempty"`
 	RequestKept      bool   `json:"request_kept"`
+	RequestAudio     bool   `json:"request_audio,omitempty"`
 	Status           int    `json:"status"`
 	ResponseType     string `json:"response_type"`
 	Response         string `json:"response"`
@@ -46,6 +48,7 @@ type Entry struct {
 	ResponseBytes     int64   `json:"response_bytes"`
 	ResponseTruncated bool    `json:"response_truncated,omitempty"`
 	ResponseKept      bool    `json:"response_kept"`
+	ResponseAudio     bool    `json:"response_audio,omitempty"`
 	Done              bool    `json:"done"`
 	DurationMs        float64 `json:"duration_ms,omitempty"`
 	// Wiped is set by Wipe: the bodies are gone, and a running request keeps
@@ -57,6 +60,8 @@ type Entry struct {
 	// the board's lock: 31.4 GB over a reply of 16,000 tokens (2026-12-26).
 	reply strings.Builder
 	tail  []byte // the reply's last bytes, an unfinished UTF-8 character
+	// asked and answered are the bodies' audio, nil for none.
+	asked, answered *clip
 }
 
 // Event is one message to a follower. Type is its SSE event name.
@@ -67,10 +72,11 @@ type Event struct {
 
 // Head is the reply's status and type, sent once it has them.
 type Head struct {
-	ID           uint64 `json:"id"`
-	Status       int    `json:"status"`
-	ResponseType string `json:"response_type"`
-	ResponseKept bool   `json:"response_kept"`
+	ID            uint64 `json:"id"`
+	Status        int    `json:"status"`
+	ResponseType  string `json:"response_type"`
+	ResponseKept  bool   `json:"response_kept"`
+	ResponseAudio bool   `json:"response_audio,omitempty"`
 }
 
 // Chunk is the reply's next text.
@@ -105,6 +111,9 @@ type Board struct {
 	Model func(r *http.Request) (model string, here bool)
 	// Client names the key the request came with.
 	Client func(r *http.Request) string
+	// Rate is the sample rate of the raw PCM a model streams, 0 when it
+	// declares none.
+	Rate func(model string) int
 
 	mu        sync.Mutex
 	next      uint64
@@ -168,7 +177,7 @@ func (b *Board) snapshot() []Entry {
 func (e *Entry) copy() Entry {
 	c := *e
 	c.Response = e.reply.String() // shares the builder's bytes, copies none
-	c.reply, c.tail = strings.Builder{}, nil
+	c.reply, c.tail, c.asked, c.answered = strings.Builder{}, nil, nil, nil
 	return c
 }
 
@@ -225,14 +234,32 @@ func (b *Board) head(e *Entry, status int, contentType string) {
 	// llama-server names its type; a backend that names none is kept as
 	// text, and a byte that is not UTF-8 reaches the page as U+FFFD.
 	e.ResponseKept = contentType == "" || text(contentType)
-	b.send(Event{"head", Head{ID: e.ID, Status: status, ResponseType: contentType, ResponseKept: e.ResponseKept}})
+	if !e.Wiped && status == http.StatusOK {
+		rate := 0
+		if b.Rate != nil {
+			rate = b.Rate(e.Model)
+		}
+		e.answered = replyAudio(e.Path, contentType, rate)
+		e.ResponseAudio = e.answered != nil
+	}
+	b.send(Event{"head", Head{ID: e.ID, Status: status, ResponseType: contentType, ResponseKept: e.ResponseKept, ResponseAudio: e.ResponseAudio}})
 }
 
 func (b *Board) write(e *Entry, p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e.ResponseBytes += int64(len(p))
-	if !e.ResponseKept || e.ResponseTruncated || e.Wiped {
+	if e.ResponseTruncated || e.Wiped {
+		return
+	}
+	if !e.ResponseKept {
+		if e.answered != nil {
+			if room := b.limit() - len(e.answered.data); len(p) > room {
+				p = p[:room]
+				e.ResponseTruncated = true
+			}
+			e.answered.data = append(e.answered.data, p...)
+		}
 		return
 	}
 	data := append(e.tail, p...)
@@ -261,6 +288,7 @@ func (b *Board) Wipe() int {
 	for _, list := range [][]*Entry{b.finished, b.running} {
 		for _, e := range list {
 			e.Request, e.tail, e.Wiped = "", nil, true
+			e.asked, e.answered = nil, nil
 			e.reply.Reset()
 			n++
 		}
@@ -317,11 +345,18 @@ func (b *Board) Wrap(next http.Handler) http.Handler {
 		e := &Entry{Time: start, Path: r.URL.Path, RequestType: r.Header.Get("Content-Type"), RequestBytes: r.ContentLength}
 		// Read before Model, which puts back a copy of what it reads. Only
 		// the kept part is read here; the rest follows from the client.
-		if r.Body != nil && (text(e.RequestType) || e.RequestType == "") {
+		if r.Body != nil && (text(e.RequestType) || e.RequestType == "" || audio(e.RequestType) || upload(e.RequestType)) {
 			read, err := io.ReadAll(io.LimitReader(r.Body, int64(b.limit())+1))
 			body := r.Body
 			r.Body = readCloser{io.MultiReader(bytes.NewReader(read), body), body}
-			if err == nil && (e.RequestType != "" || utf8.Valid(read)) {
+			if audio(e.RequestType) || upload(e.RequestType) {
+				if err == nil {
+					cut := read[:min(len(read), b.limit())]
+					e.asked = requestAudio(cut, e.RequestType)
+					e.RequestAudio = e.asked != nil
+					e.RequestTruncated = e.RequestAudio && len(cut) < len(read)
+				}
+			} else if err == nil && (e.RequestType != "" || utf8.Valid(read)) {
 				e.RequestKept = true
 				if len(read) > b.limit() {
 					read = read[:complete(read[:b.limit()])]

@@ -11,6 +11,7 @@ See CLAUDE.md for the command. Exits 1 if any check failed.
 """
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -79,6 +81,22 @@ def live_snapshot():
         for line in resp:
             if line.startswith(b"data: "):
                 return json.loads(line[6:])
+
+
+def upload(model, seconds):
+    """A transcription of that much silence, 16 kHz mono, as Dikt sends one."""
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(bytes(2 * 16000 * seconds))
+    body = (f'--x\r\nContent-Disposition: form-data; name="model"\r\n\r\n{model}\r\n'
+            '--x\r\nContent-Disposition: form-data; name="file"; filename="recording.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode()
+    req = urllib.request.Request(DAEMON + "/v1/audio/transcriptions", data=body + wav.getvalue() + b"\r\n--x--\r\n", method="POST",
+                                 headers={"Authorization": "Bearer my-key", "Content-Type": "multipart/form-data; boundary=x"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.status
 
 
 def verdict():
@@ -156,6 +174,7 @@ cmd: |
     --model {gguf}/alpha.gguf
     --ctx-size 4096
 proxy: http://127.0.0.1:${{PORT}}
+speech_sample_rate: 24000
 """
     )
     (signed / "models" / "beta.yaml").write_text(
@@ -413,6 +432,27 @@ def run(cfg, signed, off):
         snap = live_snapshot()
         check("the daemon's board holds no body", all(e.get("wiped") and not e["request"] and not e["response"] for e in snap), snap[-1:])
         shot("active-cleared")
+
+        # --- Active: audio played from the daemon (0031, 7) ---------------------------
+        def seconds(player):
+            """The length the browser decoded, once it can seek to the middle."""
+            return wait_for(lambda: player.evaluate(
+                "a => a.readyState >= 1 && (a.currentTime = a.duration / 2, a.currentTime > 0) && a.duration"), 5)
+
+        request_pane = page.locator("section", has_text="Request ·").last
+        check("an upload with a WAV is transcribed", upload("alpha", 3) == 200)
+        check("the active tab plays the upload", abs((seconds(request_pane.locator("audio")) or 0) - 3) < 0.05, request_pane.inner_text())
+        check("and shows its transcript", visible(reply_pane.get_by_text("heard "), 5), reply_pane.inner_text())
+        shot("active-upload")
+        status, _ = http("POST", DAEMON + "/v1/audio/speech", {"model": "alpha", "input": "Hello.", "response_format": "pcm", "stream_format": "sse"})
+        check("the active tab plays speech streamed as PCM events",
+              status == 200 and abs((seconds(reply_pane.locator("audio")) or 0) - 2) < 0.05, f"{status} {reply_pane.inner_text()[:300]}")
+        shot("active-speech")
+        spoken = live_snapshot()[-1]["id"]
+        page.get_by_role("button", name="Clear content").click()
+        check("clear content takes the audio too",
+              visible(reply_pane.get_by_text("Cleared."), 5) and page.locator("audio").count() == 0
+              and http("GET", f"{DAEMON}/warden/live/{spoken}/response")[0] == 404, reply_pane.inner_text())
 
         # --- The reload waits for the user's reply ------------------------------------
         reply = Stream("alpha", 60)

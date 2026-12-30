@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -29,7 +30,8 @@ import (
 // Through the daemon, a speech request asking for Opus reaches a model
 // whose file declares speech_sample_rate as a request for streamed PCM,
 // and one whose file declares none as a request for a WAV; the client gets
-// Ogg Opus of the model's speech either way (0033).
+// Ogg Opus of the model's speech either way (0033). The Active tab plays that,
+// and the raw PCM a client streams itself, at the declared rate (0031, 7).
 func TestSpeechAskedForAsOpusIsEncodedByTheHostThatRunsIt(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Fatalf("ffmpeg is not on PATH: %v", err)
@@ -148,6 +150,41 @@ func TestSpeechAskedForAsOpusIsEncodedByTheHostThatRunsIt(t *testing.T) {
 		mu.Unlock()
 		if body["response_format"] != want[0] || body["stream_format"] != want[1] || body["voice_ref"] == nil {
 			t.Errorf("%s was asked %v", model, body)
+		}
+		if status, contentType, held := heldReply(t, front.URL); status != 200 || contentType != "audio/ogg" || !bytes.Equal(held, got) {
+			t.Errorf("%s: the board plays %d %q, %d bytes, want the client's %d of audio/ogg", model, status, contentType, len(held), len(got))
+		}
+	}
+
+	resp, err := http.Post(front.URL+"/v1/audio/speech", "application/json", strings.NewReader(`{"model":"tts","input":"Hello.","response_format":"pcm","stream_format":"audio"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	status, contentType, held := heldReply(t, front.URL)
+	if status != 200 || contentType != "audio/wav" || len(held) != 44+len(pcm) || binary.LittleEndian.Uint32(held[24:]) != rate || !bytes.Equal(held[44:], pcm) {
+		t.Errorf("raw PCM: the board plays %d %q, %d bytes, want a WAV of the %d at %d Hz", status, contentType, len(held), len(pcm), rate)
+	}
+}
+
+// heldReply is the audio the board holds for the newest request's reply. The
+// board ends a request just after its client has the last byte.
+func heldReply(t *testing.T, url string) (int, string, []byte) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		entries, _ := liveSnapshot(t, url)
+		if newest := entries[len(entries)-1]; newest.Done {
+			resp, err := http.Get(fmt.Sprintf("%s/warden/live/%d/response", url, newest.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			held, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, resp.Header.Get("Content-Type"), held
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the newest request never ended on the board")
 		}
 	}
 }

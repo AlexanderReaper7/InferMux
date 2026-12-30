@@ -182,25 +182,25 @@ func TestLive_OnlyThisHostsModelPosts(t *testing.T) {
 
 func TestLive_BinaryBodiesAreSizedNotKept(t *testing.T) {
 	b := board()
-	audio := strings.Repeat("\xff\x00", 1000)
+	image := strings.Repeat("\xff\x00", 1000)
 	var reached int
 	h := b.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		reached = len(body)
-		rw.Header().Set("Content-Type", "audio/wav")
-		io.WriteString(rw, audio)
+		rw.Header().Set("Content-Type", "image/png")
+		io.WriteString(rw, image)
 	}))
-	req := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", strings.NewReader(audio))
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(image))
 	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	e := b.Snapshot()[0]
-	if reached != len(audio) {
-		t.Fatalf("backend read %d bytes, want %d", reached, len(audio))
+	if reached != len(image) {
+		t.Fatalf("backend read %d bytes, want %d", reached, len(image))
 	}
-	if e.RequestKept || e.Request != "" || e.RequestBytes != int64(len(audio)) {
+	if e.RequestKept || e.Request != "" || e.RequestBytes != int64(len(image)) {
 		t.Fatalf("request kept %v %q, %d bytes", e.RequestKept, e.Request, e.RequestBytes)
 	}
-	if e.ResponseKept || e.Response != "" || e.ResponseBytes != int64(len(audio)) || e.ResponseType != "audio/wav" {
+	if e.ResponseKept || e.Response != "" || e.ResponseBytes != int64(len(image)) || e.ResponseType != "image/png" || e.RequestAudio || e.ResponseAudio {
 		t.Fatalf("response %+v", e)
 	}
 }
